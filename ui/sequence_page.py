@@ -204,6 +204,7 @@ class SequencePage(Gtk.Box):
         self._rec = cp.SequenceRecorder()
         self._timer = 0
         self._stop_requested = False
+        self._bulk_disk_toggle = False
         for m in ("top", "bottom", "start", "end"):
             getattr(self, f"set_margin_{m}")(16)
         self._build()
@@ -283,9 +284,9 @@ class SequencePage(Gtk.Box):
         self._exec_mode_dd.connect("notify::selected", lambda *_: self._refresh_active_profile())
         opts_row.append(self._exec_mode_dd)
 
-        self._perf_chk = Gtk.CheckButton(label="Contrôle perf. en fin (STREAM / nvbandwidth / FIO Peak)")
+        self._perf_chk = Gtk.CheckButton(label="Contrôle perf. RAM / GPU en fin (STREAM / nvbandwidth)")
         self._perf_chk.set_active(False)
-        self._perf_chk.set_tooltip_text("Optionnel (décoché par défaut) : ajoute en fin de séquence un contrôle rapide de bande passante et débit.")
+        self._perf_chk.set_tooltip_text("Optionnel (décoché par défaut) : ajoute STREAM (RAM) et nvbandwidth / bande passante GPU en fin de séquence (le Peak Performance par disque est déjà inclus pour les disques cochés).")
         self._perf_chk.connect("toggled", lambda *_: self._refresh_active_profile())
         opts_row.append(self._perf_chk)
         prof_box.append(opts_row)
@@ -408,12 +409,19 @@ class SequencePage(Gtk.Box):
     def _apply_active_profile(self):
         if not self._active_profile_id or self._running:
             return
+        ssd_p, hdd_p = self._ssd_paths(), self._hdd_paths()
+        if ssd_p or hdd_p:
+            has_ssd, has_hdd = bool(ssd_p), bool(hdd_p)
+        else:
+            has_ssd, has_hdd = True, False
         spec = cp.build_profile_blocks(
             self._active_profile_id,
             tier=self._current_tier(),
             mode=self._current_exec_mode(),
             include_perf=self._perf_chk.get_active(),
             gpu_tools=self._gpu_tools,
+            has_ssd=has_ssd,
+            has_hdd=has_hdd,
         )
         self.blocks = spec["blocks"]
         self._suite_slug = spec["slug"]
@@ -494,11 +502,12 @@ class SequencePage(Gtk.Box):
             lbl_txt = d.get("label", d.get("path", "?"))
             chk = Gtk.CheckButton(label=lbl_txt)
             chk._disk_path = d.get("path", "")
-            chk.set_tooltip_text(d.get("path", ""))
+            chk._disk_media = str(d.get("media") or ("HDD" if d.get("rota") else "SSD")).upper()
+            chk.set_tooltip_text(f"{d.get('path', '')} ({chk._disk_media})")
             # Pré-cocher le 1er vrai disque de données détecté (jamais le repli /tmp)
             if has_real_disk and i == 0:
                 chk.set_active(True)
-            chk.connect("toggled", lambda *_: self._update_summary())
+            chk.connect("toggled", self._on_disk_toggled)
             self._disk_checks.append(chk)
             self._disk_box.append(chk)
         self._disk_all_btn.set_visible(len(self._disk_checks) >= 2)
@@ -543,12 +552,39 @@ class SequencePage(Gtk.Box):
         if not self._disk_checks:
             return
         all_checked = all(c.get_active() for c in self._disk_checks)
-        for c in self._disk_checks:
-            c.set_active(not all_checked)
+        self._bulk_disk_toggle = True
+        try:
+            for c in self._disk_checks:
+                c.set_active(not all_checked)
+        finally:
+            self._bulk_disk_toggle = False
         self._disk_all_btn.set_label("Tout cocher" if all_checked else "Tout décocher")
+        self._on_disk_toggled()
+
+    def _on_disk_toggled(self, *_):
+        if self._bulk_disk_toggle:
+            return
+        if self._active_profile_id in ("cpu_ram_gpu_ssd", "cpu_ram_ssd") and not self._running:
+            self._apply_active_profile()
+        else:
+            self._update_summary()
 
     def _fio_path(self) -> str:
         selected = [c._disk_path for c in self._disk_checks if c.get_active() and getattr(c, "_disk_path", "")]
+        return ",".join(selected)
+
+    def _ssd_paths(self) -> str:
+        selected = [
+            c._disk_path for c in self._disk_checks
+            if c.get_active() and getattr(c, "_disk_path", "") and getattr(c, "_disk_media", "SSD") != "HDD"
+        ]
+        return ",".join(selected)
+
+    def _hdd_paths(self) -> str:
+        selected = [
+            c._disk_path for c in self._disk_checks
+            if c.get_active() and getattr(c, "_disk_path", "") and getattr(c, "_disk_media", "SSD") == "HDD"
+        ]
         return ",".join(selected)
 
     def _target_gpus(self) -> str:
@@ -604,7 +640,8 @@ class SequencePage(Gtk.Box):
 
     def _render_item(self, bi: int, ii: int, item: dict) -> Gtk.Widget:
         row = Gtk.Box(spacing=8)
-        name = Gtk.Label(label=f'{KIND_ICON.get(item["kind"], "•")}  {_name_of(item["kind"], item.get("id", ""))}')
+        media_tag = f'[{item["media"].upper()}] ' if item.get("kind") == "fio" and item.get("media") else ""
+        name = Gtk.Label(label=f'{KIND_ICON.get(item["kind"], "•")}  {media_tag}{_name_of(item["kind"], item.get("id", ""))}')
         name.set_halign(Gtk.Align.START); name.set_hexpand(True); name.set_ellipsize(Pango.EllipsizeMode.END)
         row.append(name)
         can = cp.supports_duration(item["kind"], item.get("id", ""))
@@ -714,14 +751,22 @@ class SequencePage(Gtk.Box):
             if est["unknown"]:
                 txt += f" (+ {est['unknown']} test(s) de durée variable)"
         fio_path = self._fio_path()
+        ssd_path = self._ssd_paths()
+        hdd_path = self._hdd_paths()
         if fio_path:
-            n_d = len([p for p in fio_path.split(",") if p.strip()])
-            txt += f" · {n_d} disque(s) FIO sélectionné(s)"
+            n_ssd = len([p for p in ssd_path.split(",") if p.strip()])
+            n_hdd = len([p for p in hdd_path.split(",") if p.strip()])
+            if n_ssd and n_hdd:
+                txt += f" · {n_ssd} SSD + {n_hdd} HDD sélectionné(s)"
+            elif n_hdd:
+                txt += f" · {n_hdd} HDD sélectionné(s)"
+            else:
+                txt += f" · {n_ssd} SSD sélectionné(s)"
         d = cp.describe_blocks(self.blocks)
         self._summary.set_markup(f'<span foreground="#a0a0a0" size="small">{GLib.markup_escape_text(txt)}'
                                  + (f'\n{GLib.markup_escape_text(d)}' if d else "") + '</span>')
         warns = []
-        steps = cp.blocks_to_steps(self.blocks, fio_path, self._target_gpus())
+        steps = cp.blocks_to_steps(self.blocks, fio_path, self._target_gpus(), ssd_path=ssd_path, hdd_path=hdd_path)
         flat = [s for st in steps for s in (st.get("parallel") or [st])]
         if any("fio" in s for s in flat) and not fio_path:
             warns.append("Aucun disque de test (fio) coché : sélectionnez au moins un disque de données ci-dessus, ou choisissez le profil CPU + RAM + GPU.")
@@ -880,7 +925,9 @@ class SequencePage(Gtk.Box):
         if self._running:
             return
         fio_path = self._fio_path()
-        steps = cp.blocks_to_steps(self.blocks, fio_path, self._target_gpus())
+        ssd_path = self._ssd_paths()
+        hdd_path = self._hdd_paths()
+        steps = cp.blocks_to_steps(self.blocks, fio_path, self._target_gpus(), ssd_path=ssd_path, hdd_path=hdd_path)
         errs = validate_steps(steps)
         flat = [s for st in steps for s in (st.get("parallel") or [st])]
         if any("fio" in s for s in flat) and not fio_path:

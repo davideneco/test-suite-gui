@@ -91,7 +91,8 @@ def format_duration(sec: int) -> str:
     return f"{sec // 3600} h {sec % 3600 // 60:02d}"
 
 
-def item_to_step(item: Dict, fio_path: str = "", target_gpus: str = "") -> Dict:
+def item_to_step(item: Dict, fio_path: str = "", target_gpus: str = "",
+                 ssd_path: str = "", hdd_path: str = "") -> Dict:
     """Convertit un test de l'interface en étape du moteur."""
     kind, ident, t = item["kind"], item.get("id", ""), int(item.get("time_s") or 0)
     if kind == "pause":
@@ -101,8 +102,17 @@ def item_to_step(item: Dict, fio_path: str = "", target_gpus: str = "") -> Dict:
         step = {"stress": ident}
     elif kind == "fio":
         step = {"fio": ident}
-        if item.get("path") or fio_path:
-            step["path"] = item.get("path") or fio_path
+        media = str(item.get("media") or "").strip().lower()
+        resolved_path = item.get("path") or ""
+        if not resolved_path:
+            if media == "ssd" and ssd_path:
+                resolved_path = ssd_path
+            elif media == "hdd" and hdd_path:
+                resolved_path = hdd_path
+            else:
+                resolved_path = fio_path
+        if resolved_path:
+            step["path"] = resolved_path
     else:
         step = {"bench": ident}
         if target_gpus and supports_gpu_target(ident):
@@ -116,12 +126,13 @@ def item_to_step(item: Dict, fio_path: str = "", target_gpus: str = "") -> Dict:
     return step
 
 
-def blocks_to_steps(blocks: List[Dict], fio_path: str = "", target_gpus: str = "") -> List[Dict]:
+def blocks_to_steps(blocks: List[Dict], fio_path: str = "", target_gpus: str = "",
+                    ssd_path: str = "", hdd_path: str = "") -> List[Dict]:
     """Étapes du moteur : un bloc « par » de 2 tests ou plus devient {"parallel": [...]}."""
     steps: List[Dict] = []
     for b in blocks:
         items = [i for i in b.get("items", []) if i.get("kind") and (i.get("id") or i["kind"] == "pause")]
-        subs = [item_to_step(i, fio_path, target_gpus) for i in items]
+        subs = [item_to_step(i, fio_path, target_gpus, ssd_path=ssd_path, hdd_path=hdd_path) for i in items]
         if b.get("mode") == "par" and len([s for s in subs if "pause" not in s]) >= 2:
             steps.append({"parallel": [s for s in subs if "pause" not in s]})
         else:
@@ -206,23 +217,23 @@ def is_user_suite(path: str) -> bool:
 SEQUENCE_PROFILES = (
     {
         "id": "cpu_ram_gpu_ssd",
-        "name": "CPU + RAM + GPU + SSD",
+        "name": "CPU + RAM + GPU + SSD/HDD",
         "icon": "🔥",
-        "desc": "Validation complète de la machine : chauffe, stabilité et détection d'erreurs sur tous les composants.",
+        "desc": "Validation complète : chauffe simultanée (CPU/RAM + GPU + burn dédié SSD et/ou HDD), stabilité (gpu-burn, VRAM, CRC) puis Peak Performance par disque.",
         "components": ("cpu_ram", "gpu", "ssd"),
     },
     {
         "id": "cpu_ram_gpu",
         "name": "CPU + RAM + GPU",
         "icon": "🎮",
-        "desc": "Validation calcul et GPU (chauffe, stabilité, intégrité VRAM) sans écriture sur disque de données.",
+        "desc": "Validation calcul et GPU (chauffe gpu-fryer, stabilité gpu-burn, intégrité VRAM) sans écriture sur disque de données.",
         "components": ("cpu_ram", "gpu"),
     },
     {
         "id": "cpu_ram_ssd",
-        "name": "CPU + RAM + SSD",
+        "name": "CPU + RAM + SSD/HDD",
         "icon": "💾",
-        "desc": "Validation serveur calcul et stockage (chauffe CPU/RAM + chauffe et intégrité CRC SSD, sans GPU).",
+        "desc": "Validation serveur calcul et stockage : chauffe CPU/RAM + burn dédié SSD et/ou HDD, intégrité CRC, puis Peak Performance par disque (sans GPU).",
         "components": ("cpu_ram", "ssd"),
     },
 )
@@ -232,6 +243,7 @@ DURATION_TIERS = (
         "id": "quick",
         "label": "Rapide (10 min)",
         "burn_s": 600,
+        "gpu_stab_s": 180,
         "vram_s": 180,
         "crc_s": 300,
         "stress_id": "mix_5m",
@@ -241,6 +253,7 @@ DURATION_TIERS = (
         "id": "standard",
         "label": "Standard (30 min)",
         "burn_s": 1800,
+        "gpu_stab_s": 600,
         "vram_s": 300,
         "crc_s": 600,
         "stress_id": "mix_30m",
@@ -250,6 +263,7 @@ DURATION_TIERS = (
         "id": "burnin",
         "label": "Burn-in (2 h)",
         "burn_s": 7200,
+        "gpu_stab_s": 1800,
         "vram_s": 600,
         "crc_s": 1800,
         "stress_id": "mix_4h",
@@ -259,7 +273,8 @@ DURATION_TIERS = (
         "id": "proto_8h",
         "label": "Qualification Proto (8 h)",
         "burn_s": 21600,
-        "vram_s": 3600,
+        "gpu_stab_s": 1800,
+        "vram_s": 1800,
         "crc_s": 3600,
         "stress_id": "mix_4h",
         "cooldown_s": 60,
@@ -280,8 +295,9 @@ def get_duration_tier(tier_id: str) -> Dict:
 def select_gpu_tools(tool_check=None, has_nvidia: Optional[bool] = None) -> Dict:
     """Choisit automatiquement les outils GPU adaptés à la machine (repli universel NVIDIA → OpenCL → Vulkan/clpeak).
 
-    Retourne {'stress': dict, 'vram': dict|None, 'perf': dict|None, 'label': str}.
-    Priorité : chauffe et vérification d'erreurs avant toute mesure de performance.
+    Retourne {'stress': dict, 'stability': dict|None, 'vram': dict|None, 'perf': dict|None, 'label': str}.
+    Sur NVIDIA avec gpu-fryer et gpu-burn : gpu-fryer teste la température/chauffe maximale et gpu-burn teste
+    la stabilité CUDA (en plus du contrôle VRAM 95 %).
     """
     if tool_check is None:
         from core.bench_utils import tool_exists
@@ -303,19 +319,25 @@ def select_gpu_tools(tool_check=None, has_nvidia: Optional[bool] = None) -> Dict
 
     if has_nvidia and (has_fryer or has_burn):
         stress_id = "gpu_fryer" if has_fryer else "gpu_burn"
+        # Si gpu-fryer ET gpu-burn sont présents : gpu-fryer = température/chauffe, gpu-burn = stabilité CUDA
+        stability_item = {"kind": "bench", "id": "gpu_burn"} if (has_fryer and has_burn) else None
         vram_item = {"kind": "bench", "id": "gpu_vram_test"} if has_burn else (
             {"kind": "bench", "id": "gpu_oclburn", "params": {"mode": "memory", "vram_pct": 90}} if has_ocl else None
         )
         perf_item = {"kind": "bench", "id": "gpu_nvbandwidth"} if has_nvbw else (
             {"kind": "bench", "id": "gpu_vram_bw"} if has_clpeak else None
         )
-        stress_name = "gpu-fryer" if has_fryer else "gpu-burn"
-        vram_name = " + VRAM" if vram_item else ""
+        parts = ["gpu-fryer température" if has_fryer else "gpu-burn"]
+        if stability_item:
+            parts.append("gpu-burn stabilité")
+        if vram_item:
+            parts.append("VRAM")
         return {
             "stress": {"kind": "bench", "id": stress_id},
+            "stability": stability_item,
             "vram": vram_item,
             "perf": perf_item,
-            "label": f"NVIDIA ({stress_name}{vram_name})",
+            "label": f"NVIDIA ({' + '.join(parts)})",
         }
 
     if has_ocl:
@@ -325,6 +347,7 @@ def select_gpu_tools(tool_check=None, has_nvidia: Optional[bool] = None) -> Dict
         )
         return {
             "stress": {"kind": "bench", "id": "gpu_oclburn", "params": {"mode": "power"}},
+            "stability": None,
             "vram": {"kind": "bench", "id": "gpu_oclburn", "params": {"mode": "memory", "vram_pct": 90}},
             "perf": perf_item,
             "label": "OpenCL toutes marques (oclburn puissance + VRAM)",
@@ -335,6 +358,7 @@ def select_gpu_tools(tool_check=None, has_nvidia: Optional[bool] = None) -> Dict
         perf_item = {"kind": "bench", "id": "gpu_clpeak"} if has_clpeak else {"kind": "bench", "id": "gpu_vkpeak"}
         return {
             "stress": {"kind": "bench", "id": stress_id},
+            "stability": None,
             "vram": None,
             "perf": perf_item,
             "label": f"Repli universel ({'vkpeak' if has_vkpeak else 'clpeak'})",
@@ -343,6 +367,7 @@ def select_gpu_tools(tool_check=None, has_nvidia: Optional[bool] = None) -> Dict
     # Dernier repli déclaratif (oclburn reste universel toutes marques si installé ensuite)
     return {
         "stress": {"kind": "bench", "id": "gpu_oclburn", "params": {"mode": "power"}},
+        "stability": None,
         "vram": {"kind": "bench", "id": "gpu_oclburn", "params": {"mode": "memory", "vram_pct": 90}},
         "perf": {"kind": "bench", "id": "gpu_vram_bw"},
         "label": "OpenCL par défaut (oclburn)",
@@ -355,13 +380,20 @@ def build_profile_blocks(
     mode: str = "par",
     include_perf: bool = False,
     gpu_tools: Optional[Dict] = None,
+    has_ssd: Optional[bool] = None,
+    has_hdd: bool = False,
+    include_disk_peak: bool = True,
 ) -> Dict:
-    """Construit les blocs d'une séquence pour l'un des profils (CPU+RAM+GPU+SSD, CPU+RAM+GPU, CPU+RAM+SSD).
+    """Construit les blocs d'une séquence pour l'un des profils (CPU+RAM+GPU+SSD/HDD, CPU+RAM+GPU, CPU+RAM+SSD/HDD).
 
     - Priorité chauffe / stabilité / erreurs en tête.
-    - `mode='par'` (défaut) : chauffe simultanée de tous les composants du profil puis contrôles d'intégrité (VRAM / CRC).
-    - `mode='seq'` : enchaînement composant par composant (CPU+RAM → GPU → SSD) avec pauses de refroidissement.
-    - `include_perf=True` : ajoute en fin de séquence un bloc optionnel de contrôle de performance (STREAM / nvbandwidth / FIO Peak).
+    - Sépare automatiquement le burn SSD (`heat_rand_mixed_1h`) et le burn HDD (`hdd_burn_in_2h`) selon les disques
+      sélectionnés (`has_ssd`, `has_hdd`), avec leurs contrôles d'intégrité CRC respectifs.
+    - Sur NVIDIA avec `gpu-fryer` et `gpu-burn` : `gpu-fryer` en Bloc 1 (température) et `gpu-burn` en Bloc 2 (stabilité)
+      suivi du test VRAM 95 %.
+    - `include_disk_peak=True` (défaut) : ajoute en fin de séquence le profil Peak Performance dédié pour chaque type
+      de disque (`peak_suite_all` pour SSD, `hdd_peak_suite` pour HDD), toujours APRÈS chauffe / stabilité / erreurs.
+    - `include_perf=True` : ajoute également STREAM (RAM) et nvbandwidth / bande passante GPU dans ce bloc final.
     """
     prof = get_sequence_profile(profile_id)
     if not prof:
@@ -369,8 +401,18 @@ def build_profile_blocks(
     tcfg = get_duration_tier(tier)
     comps = prof["components"]
     has_gpu = "gpu" in comps
-    has_ssd = "ssd" in comps
+    has_storage = "ssd" in comps
+    if has_storage:
+        use_ssd = True if has_ssd is None else bool(has_ssd)
+        use_hdd = bool(has_hdd)
+        if not use_ssd and not use_hdd:
+            use_ssd = True
+    else:
+        use_ssd = False
+        use_hdd = False
+
     burn_s = int(tcfg["burn_s"])
+    gpu_stab_s = int(tcfg.get("gpu_stab_s", tcfg["vram_s"]))
     vram_s = int(tcfg["vram_s"])
     crc_s = int(tcfg["crc_s"])
     cool_s = int(tcfg["cooldown_s"])
@@ -387,15 +429,21 @@ def build_profile_blocks(
         par_items = [{"kind": "stress", "id": tcfg["stress_id"], "time_s": burn_s}]
         if has_gpu and gtools.get("stress"):
             par_items.append(_with_time(gtools["stress"], burn_s))
-        if has_ssd:
-            par_items.append({"kind": "fio", "id": "heat_rand_mixed_1h", "time_s": burn_s})
+        if use_ssd:
+            par_items.append({"kind": "fio", "id": "heat_rand_mixed_1h", "time_s": burn_s, "media": "ssd"})
+        if use_hdd:
+            par_items.append({"kind": "fio", "id": "hdd_burn_in_2h", "time_s": burn_s, "media": "hdd"})
         blocks.append({"mode": "par", "items": par_items})
 
         check_items: List[Dict] = []
+        if has_gpu and gtools.get("stability"):
+            check_items.append(_with_time(gtools["stability"], gpu_stab_s))
         if has_gpu and gtools.get("vram"):
             check_items.append(_with_time(gtools["vram"], vram_s))
-        if has_ssd:
-            check_items.append({"kind": "fio", "id": "stab_verify_crc_30m", "time_s": crc_s})
+        if use_ssd:
+            check_items.append({"kind": "fio", "id": "stab_verify_crc_30m", "time_s": crc_s, "media": "ssd"})
+        if use_hdd:
+            check_items.append({"kind": "fio", "id": "stab_verify_crc_30m", "time_s": crc_s, "media": "hdd"})
         if check_items:
             blocks.append({"mode": "seq", "items": [{"kind": "pause", "id": "", "time_s": cool_s}] + check_items})
     else:
@@ -404,20 +452,32 @@ def build_profile_blocks(
             seq_items.append({"kind": "pause", "id": "", "time_s": cool_s})
             if gtools.get("stress"):
                 seq_items.append(_with_time(gtools["stress"], burn_s))
+            if gtools.get("stability"):
+                seq_items.append(_with_time(gtools["stability"], gpu_stab_s))
             if gtools.get("vram"):
                 seq_items.append(_with_time(gtools["vram"], vram_s))
-        if has_ssd:
+        if use_ssd:
             seq_items.append({"kind": "pause", "id": "", "time_s": cool_s})
-            seq_items.append({"kind": "fio", "id": "heat_rand_mixed_1h", "time_s": burn_s})
-            seq_items.append({"kind": "fio", "id": "stab_verify_crc_30m", "time_s": crc_s})
+            seq_items.append({"kind": "fio", "id": "heat_rand_mixed_1h", "time_s": burn_s, "media": "ssd"})
+            seq_items.append({"kind": "fio", "id": "stab_verify_crc_30m", "time_s": crc_s, "media": "ssd"})
+        if use_hdd:
+            seq_items.append({"kind": "pause", "id": "", "time_s": cool_s})
+            seq_items.append({"kind": "fio", "id": "hdd_burn_in_2h", "time_s": burn_s, "media": "hdd"})
+            seq_items.append({"kind": "fio", "id": "stab_verify_crc_30m", "time_s": crc_s, "media": "hdd"})
         blocks.append({"mode": "seq", "items": seq_items})
 
+    # Bloc final : Peak Performance par type de disque (SSD / HDD) + option perf RAM/GPU, toujours en dernier
+    perf_items: List[Dict] = []
+    if include_disk_peak:
+        if use_ssd:
+            perf_items.append({"kind": "fio", "id": "peak_suite_all", "time_s": 0, "media": "ssd"})
+        if use_hdd:
+            perf_items.append({"kind": "fio", "id": "hdd_peak_suite", "time_s": 0, "media": "hdd"})
     if include_perf:
-        perf_items: List[Dict] = [{"kind": "bench", "id": "ram_stream", "time_s": 0}]
+        perf_items.append({"kind": "bench", "id": "ram_stream", "time_s": 0})
         if has_gpu and gtools.get("perf"):
             perf_items.append(_with_time(gtools["perf"], 0))
-        if has_ssd:
-            perf_items.append({"kind": "fio", "id": "peak_suite_all", "time_s": 0})
+    if perf_items:
         blocks.append({"mode": "seq", "items": perf_items})
 
     mode_lbl = "parallèle" if mode == "par" else "séquentiel"
@@ -430,7 +490,9 @@ def build_profile_blocks(
         "blocks": blocks,
         "gpu_label": gtools.get("label", "") if has_gpu else "",
         "needs_gpu": has_gpu,
-        "needs_ssd": has_ssd,
+        "needs_ssd": has_storage,
+        "has_ssd": use_ssd,
+        "has_hdd": use_hdd,
     }
 
 

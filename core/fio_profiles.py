@@ -121,7 +121,7 @@ def _get_mounted_disks_now() -> list:
                     return True
             return False
 
-        def walk(devices, parent_tran="", parent_model="", parent_serial=""):
+        def walk(devices, parent_tran="", parent_model="", parent_serial="", parent_rota=None):
             for dev in devices:
                 name    = dev.get("name", "")
                 dtype   = dev.get("type", "")
@@ -133,6 +133,15 @@ def _get_mounted_disks_now() -> list:
                 label   = (dev.get("label")  or "").strip()
                 devpath = (dev.get("path")   or f"/dev/{name}").strip()
 
+                # Détection SSD vs HDD via ROTA (bool/int/str) + transport NVMe
+                raw_rota = dev.get("rota")
+                if raw_rota is None:
+                    is_hdd = bool(parent_rota) if parent_rota is not None else False
+                else:
+                    is_hdd = str(raw_rota).strip().lower() in ("1", "true")
+                if tran == "nvme" or devpath.startswith("/dev/nvme"):
+                    is_hdd = False
+                media = "HDD" if is_hdd else "SSD"
 
                 # Ignorer loop, rom, swap
                 if dtype in ("loop", "rom") or not name:
@@ -150,7 +159,7 @@ def _get_mounted_disks_now() -> list:
                 sys_mounted = has_system_mount(dev)
 
                 # Construire un label court et propre pour ne pas déformer le menu GTK4
-                disk_type = tran.upper() if tran else "HDD/SSD"
+                disk_type = tran.upper() if tran else media
                 short_model = model.split()[0] if model else disk_type
 
                 if is_mounted:
@@ -159,12 +168,14 @@ def _get_mounted_disks_now() -> list:
                     if any(d.get("path") == mp for d in storage_disks if d.get("mounted")):
                         continue
                     more = f" (+{len(usable_mps)-1})" if len(usable_mps) > 1 else ""
-                    entry_label = f"📁 {mp}{more} ({size} — {short_model})"
+                    entry_label = f"📁 [{media}] {mp}{more} ({size} — {short_model})"
                     storage_disks.append({
                         "path":    mp,
                         "all_mps": usable_mps,
                         "label":   entry_label,
                         "type":    disk_type,
+                        "media":   media,
+                        "rota":    is_hdd,
                         "model":   model,
                         "size":    size,
                         "dev":     devpath,
@@ -174,11 +185,13 @@ def _get_mounted_disks_now() -> list:
                     })
                 elif not sys_mounted:
                     status = "brut" if not fstype else "non monté"
-                    entry_label = f"🖲️ {devpath} ({size} — {short_model} {status})"
+                    entry_label = f"🖲️ [{media}] {devpath} ({size} — {short_model} {status})"
                     storage_disks.append({
                         "path":    devpath,
                         "label":   entry_label,
                         "type":    disk_type,
+                        "media":   media,
+                        "rota":    is_hdd,
                         "model":   model,
                         "size":    size,
                         "dev":     devpath,
@@ -194,7 +207,7 @@ def _get_mounted_disks_now() -> list:
                     })
 
                 for child in dev.get("children", []):
-                    walk([child], tran, model, serial)
+                    walk([child], tran, model, serial, is_hdd)
 
         walk(data.get("blockdevices", []))
 
@@ -210,6 +223,8 @@ def _get_mounted_disks_now() -> list:
             "path":    "/tmp",
             "label":   "/tmp  [aucun stockage detecte — utilise /tmp]",
             "type":    "?",
+            "media":   "SSD",
+            "rota":    False,
             "model":   "",
             "size":    "?",
             "dev":     "",
@@ -397,6 +412,23 @@ BUILTIN_PROFILES = [
         "icon": "🔄",
         "builtin": True,
         "params": {"rw_mode": "rw", "bs": "1m", "iodepth": 4, "numjobs": 1, "io_engine": "libaio", "direct": True, "size_mb": 4096, "runtime_s": 60, "rwmixread": 70},
+    },
+    {
+        "id": "hdd_peak_suite",
+        "name": "🏆 Suite Peak HDD — Lecture / Écriture / Mixte / 4K NCQ",
+        "category": "Peak Performance",
+        "tab": "hdd",
+        "description": "Enchaîne les mesures Peak adaptées aux disques durs mécaniques : Seq 1M Lecture, Seq 1M Écriture, Mixte 70/30 et Aléatoire 4K NCQ (QD16).",
+        "icon": "🏆",
+        "builtin": True,
+        "is_suite": True,
+        "suite_tests": [
+            "hdd_perf_standard",
+            "hdd_perf_write_standard",
+            "hdd_perf_mixed",
+            "hdd_rand4k_ncq",
+        ],
+        "params": {"rw_mode": "read", "bs": "1m", "iodepth": 4, "numjobs": 1, "io_engine": "libaio", "direct": True, "size_mb": 4096, "runtime_s": 60},
     },
 ]
 
