@@ -1,0 +1,17 @@
+{
+  "name": "Qualification Proto 8 h — CPU + RAM + GPU + SSD",
+  "description": "Protocole longue durée avant mise en production (~8 h) : 6 h de burn-in parallèle (CPU+RAM, GPU, SSD) pour valider thermique, alimentation et stabilité, puis 1 h d'intégrité VRAM et 1 h d'intégrité CRC SSD. Compatible toutes marques GPU (OpenCL) en CLI ; l'interface choisit automatiquement gpu-fryer/gpu-burn sur NVIDIA. Utilisable avec --save-reference <nom> puis --reference <nom>.",
+  "cooldown_s": 60,
+  "steps": [
+    {
+      "parallel": [
+        {"stress": "mix_4h", "time_s": 21600},
+        {"bench": "gpu_oclburn", "time_s": 21600, "params": {"mode": "power"}},
+        {"fio": "heat_rand_mixed_1h", "time_s": 21600}
+      ]
+    },
+    {"pause": 60},
+    {"bench": "gpu_oclburn", "time_s": 3600, "params": {"mode": "memory", "vram_pct": 90}},
+    {"fio": "stab_verify_crc_30m", "time_s": 3600}
+  ]
+}

@@ -197,6 +197,10 @@ class SequencePage(Gtk.Box):
         self._active_profile_id = None
         self._suite_slug = "sequence"
         self._profile_btns = {}
+        self._ref_names = []
+        self._last_results = []
+        self._last_sysinfo = None
+        self._last_meta = {}
         self._rec = cp.SequenceRecorder()
         self._timer = 0
         self._stop_requested = False
@@ -237,7 +241,11 @@ class SequencePage(Gtk.Box):
         self._btn_open.connect("clicked", lambda *_: self._open(self._run_dir))
         self._btn_html = Gtk.Button(label="🌐 Ouvrir le rapport"); self._btn_html.set_sensitive(False)
         self._btn_html.connect("clicked", lambda *_: self._open(self._html_path))
-        bar.append(self._btn_open); bar.append(self._btn_html)
+        self._btn_save_ref = Gtk.Button(label="📌 Enregistrer comme référence")
+        self._btn_save_ref.set_sensitive(False)
+        self._btn_save_ref.set_tooltip_text("Enregistre les résultats et le matériel de ce serveur validé comme référence pour comparer les prochains serveurs.")
+        self._btn_save_ref.connect("clicked", self._on_save_reference)
+        bar.append(self._btn_open); bar.append(self._btn_html); bar.append(self._btn_save_ref)
         self.append(bar)
 
         # Encart Profils rapides (CPU+RAM+GPU+SSD, CPU+RAM+GPU, CPU+RAM+SSD) + palier + mode + option perf
@@ -322,6 +330,20 @@ class SequencePage(Gtk.Box):
         self._stop_fault = Gtk.CheckButton(label="Arrêter si panne matérielle critique")
         self._stop_fault.set_active(True)
         grid.attach(self._stop_fault, 2, 1, 2, 1)
+
+        grid.attach(lbl("Comparer à une référence :"), 0, 2, 1, 1)
+        ref_row = Gtk.Box(spacing=6)
+        self._ref_dd = Gtk.DropDown(model=Gtk.StringList.new(["Aucune (règles universelles)"]))
+        self._ref_dd.set_hexpand(True)
+        self._ref_dd.set_tooltip_text("Compare automatiquement ce serveur à un serveur proto/référence enregistré (~/.benchsuite/references/).")
+        ref_row.append(self._ref_dd)
+        btn_ref_reload = Gtk.Button(label="↻")
+        btn_ref_reload.add_css_class("flat")
+        btn_ref_reload.set_tooltip_text("Actualiser la liste des références enregistrées")
+        btn_ref_reload.connect("clicked", lambda *_: self._refresh_references())
+        ref_row.append(btn_ref_reload)
+        grid.attach(ref_row, 1, 2, 3, 1)
+        self._refresh_references()
         self.append(grid)
 
         # Deux onglets : construction de la séquence / suivi en direct (graphiques + journal)
@@ -775,6 +797,84 @@ class SequencePage(Gtk.Box):
         dlg.set_child(box)
         dlg.present()
 
+    # ── Machines de référence (serveur proto → comparaison production) ──────
+    def _refresh_references(self, select_name: str = ""):
+        """Recharge la liste des références enregistrées dans ~/.benchsuite/references/."""
+        prev = select_name or self._selected_reference_name()
+        try:
+            from core.verdict import list_references
+            refs = list_references()
+        except Exception:
+            refs = []
+        self._ref_names = [""] + refs
+        labels = ["Aucune (règles universelles)"] + [f"📌 {r}" for r in refs]
+        self._ref_dd.set_model(Gtk.StringList.new(labels))
+        if prev and prev in self._ref_names:
+            self._ref_dd.set_selected(self._ref_names.index(prev))
+        else:
+            self._ref_dd.set_selected(0)
+
+    def _selected_reference_name(self) -> str:
+        if not hasattr(self, "_ref_dd") or not self._ref_names:
+            return ""
+        i = self._ref_dd.get_selected()
+        return self._ref_names[i] if 0 <= i < len(self._ref_names) else ""
+
+    def _on_save_reference(self, *_):
+        if not self._last_results:
+            self._log_line("Aucun résultat à enregistrer comme référence.")
+            return
+        from core import verdict as vd
+        default_name = (
+            self._last_meta.get("model")
+            or self._last_meta.get("system_name")
+            or "serveur_proto"
+        ).strip()
+        dlg = Gtk.Window(title="Enregistrer comme machine de référence")
+        dlg.set_transient_for(self.win); dlg.set_modal(True); dlg.set_default_size(430, 185)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{m}")(14)
+        info = Gtk.Label()
+        info.set_markup(
+            '<span foreground="#a0a0a0" size="small">'
+            'Enregistre le matériel attendu, les températures médianes et les scores de ce serveur '
+            'dans <tt>~/.benchsuite/references/</tt> pour comparer automatiquement les prochains serveurs.</span>'
+        )
+        info.set_halign(Gtk.Align.START); info.set_wrap(True)
+        box.append(info)
+        box.append(Gtk.Label(label="Nom de la référence (ex. modèle de serveur) :", halign=Gtk.Align.START))
+        entry = Gtk.Entry(); entry.set_text(default_name)
+        box.append(entry)
+        tol_row = Gtk.Box(spacing=8)
+        tol_row.append(Gtk.Label(label="Tolérance d'écart de score (%) :", halign=Gtk.Align.START))
+        tol_spin = Gtk.SpinButton.new_with_range(1, 50, 1)
+        tol_spin.set_value(float(vd.DEFAULTS.get("ref_score_tol_pct", 5.0)))
+        tol_row.append(tol_spin)
+        box.append(tol_row)
+        ok = Gtk.Button(label="📌 Enregistrer la référence"); ok.add_css_class("btn-run")
+
+        def save(*_):
+            name = entry.get_text().strip() or "serveur_proto"
+            tol = float(tol_spin.get_value())
+            try:
+                ref = vd.build_reference(name, self._last_results, self._last_sysinfo or {}, self._last_meta, tolerance_pct=tol)
+                path = vd.save_reference(ref)
+                ref_slug = os.path.splitext(os.path.basename(path))[0]
+                self._refresh_references(select_name=ref_slug)
+                self._log_line(
+                    f"📌 Référence enregistrée : {path}\n"
+                    f"   → Sélectionnable dans « Comparer à une référence » ou en CLI : --reference \"{ref_slug}\""
+                )
+            except Exception as exc:
+                self._log_line(f"✗ Impossible d'enregistrer la référence : {exc}")
+            dlg.close()
+
+        ok.connect("clicked", save); entry.connect("activate", save)
+        box.append(ok)
+        dlg.set_child(box)
+        dlg.present()
+
     # ── Exécution ───────────────────────────────────────────────────────────
     def _on_run(self, *_):
         if self._running:
@@ -793,6 +893,7 @@ class SequencePage(Gtk.Box):
         self._stop_requested = False
         self._btn_run.set_sensitive(False); self._btn_stop.set_sensitive(True)
         self._btn_open.set_sensitive(False); self._btn_html.set_sensitive(False)
+        self._btn_save_ref.set_sensitive(False)
         self._set_text(self._log, "")
         self._rec = cp.SequenceRecorder()
         self._chart.set_recorder(self._rec)
@@ -810,6 +911,7 @@ class SequencePage(Gtk.Box):
             "cooldown": float(self._cool.get_value()),
             "stop_on_fault": self._stop_fault.get_active(),
             "suite_slug": self._suite_slug or "sequence",
+            "reference_name": self._selected_reference_name(),
         }
         threading.Thread(target=self._worker, args=(steps, sysinfo, params), daemon=True).start()
 
@@ -827,7 +929,7 @@ class SequencePage(Gtk.Box):
             self._worker_inner(steps, sysinfo, params)
         except Exception as exc:
             self._ui(self._log_line, f"✗ Erreur inattendue pendant la séquence : {type(exc).__name__}: {exc}")
-            self._ui(self._finished, [], "aborted", {}, self._run_dir, True)
+            self._ui(self._finished, [], "aborted", {}, self._run_dir, True, sysinfo, {})
 
     def _worker_inner(self, steps, sysinfo, params):
         """Préflight, inventaire, campagne, rapports. L'interface n'est touchée que via GLib.idle_add."""
@@ -843,6 +945,15 @@ class SequencePage(Gtk.Box):
             pass
         meta.setdefault("system_name", meta.get("model") or "machine")
         suite_slug = params.get("suite_slug") or "sequence"
+        reference = None
+        ref_name = params.get("reference_name") or ""
+        if ref_name:
+            try:
+                from core import verdict as vd
+                reference = vd.load_reference(ref_name)
+                self._ui(self._log_line, f"Référence de comparaison chargée : {reference.get('name', ref_name)}")
+            except Exception as exc:
+                self._ui(self._log_line, f"⚠ Impossible de charger la référence « {ref_name} » : {exc}")
         run_dir = cp.make_run_dir(OUTPUT_DIR, meta, suite_slug)
         os.makedirs(run_dir, exist_ok=True)
         self._run_dir = run_dir
@@ -861,7 +972,7 @@ class SequencePage(Gtk.Box):
                 self._ui(self._log_line, "Vérifications avant test :\n" + preflight.format_items(items))
             if preflight.has_blocking(items):
                 self._ui(self._log_line, "✗ ARRÊT : corrigez les erreurs ci-dessus.")
-                self._ui(self._finished, [], "aborted", {}, run_dir, True)
+                self._ui(self._finished, [], "aborted", {}, run_dir, True, sysinfo, meta)
                 return
         except Exception as exc:
             self._ui(self._log_line, f"(vérifications ignorées : {exc})")
@@ -875,7 +986,7 @@ class SequencePage(Gtk.Box):
 
         if self._stop_requested:
             self._ui(self._log_line, "⏹ Séquence annulée avant le départ.")
-            self._ui(self._finished, [], "aborted", {}, run_dir, True)
+            self._ui(self._finished, [], "aborted", {}, run_dir, True, sysinfo, meta)
             return
 
         rec = self._rec
@@ -907,8 +1018,8 @@ class SequencePage(Gtk.Box):
         if seq:
             meta["sequence_series"] = seq     # courbes reprises dans les rapports (HTML, PDF, CSV, JSON)
         self._ui(self._set_progress, 1.0, "Génération des rapports…")
-        fin = cp.finalize_campaign(results, run_dir, meta, sysinfo, inv_before)
-        self._ui(self._finished, results, status, fin, run_dir, False)
+        fin = cp.finalize_campaign(results, run_dir, meta, sysinfo, inv_before, reference=reference)
+        self._ui(self._finished, results, status, fin, run_dir, False, sysinfo, meta)
 
     def _ui(self, fn, *args):
         """Planifie fn(*args) dans le thread GTK."""
@@ -923,7 +1034,7 @@ class SequencePage(Gtk.Box):
         except Exception:
             pass
 
-    def _finished(self, results, status, fin, run_dir, blocked):
+    def _finished(self, results, status, fin, run_dir, blocked, sysinfo=None, meta=None):
         self._running = False
         self._runner = None
         if self._timer:
@@ -935,6 +1046,10 @@ class SequencePage(Gtk.Box):
         if blocked:
             self._progress.set_text("Arrêtée avant le départ")
             return
+        self._last_results = list(results or [])
+        self._last_sysinfo = sysinfo
+        self._last_meta = dict(meta or {})
+        self._btn_save_ref.set_sensitive(bool(self._last_results))
         v = (fin or {}).get("verdict")
         if v:
             self._log_line(f"\nVerdict : {v['label']}")

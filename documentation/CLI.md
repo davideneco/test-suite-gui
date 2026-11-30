@@ -192,7 +192,12 @@ Profils prêts à l'emploi livrés :
 - `./cli.py --suite cpu_ram_ssd --fio-path /mnt/data`
 - `./cli.py --suite burn_parallele --fio-path /mnt/data`
 
-Les mêmes séquences se choisissent en un clic dans l'interface (onglet « Séquence automatique » : profil, palier 10 min / 30 min / 2 h, mode parallèle ou séquentiel, option performance en fin, multi-disques par cases à cocher) et s'enregistrent dans `~/.benchsuite/suites/`. Un seul relevé électronique + inventaire couvre le groupe ; une panne matérielle critique ou un arrêt stoppe tous les tests du groupe. Deux tests GPU, ou deux tests fio sur le même disque, dans un même groupe se partagent la ressource : les mesures sont faussées (avertissement affiché).
+Protocole **Qualification Proto (~8 h)** avant mise en production (6 h de burn-in parallèle + 1 h VRAM + 1 h CRC SSD) :
+- Serveur proto de référence : `./cli.py --suite qualification_proto_complet --fio-path /dev/nvme0n1 --save-reference proto_srv_a`
+- Serveurs suivants (comparés automatiquement à la référence) : `./cli.py --suite qualification_proto_complet --fio-path /dev/nvme0n1 --reference proto_srv_a`
+- Variantes sans SSD / sans GPU : `qualification_proto_gpu`, `qualification_proto_ssd`.
+
+Les mêmes séquences et la gestion de référence (« 📌 Enregistrer comme référence » / « Comparer à une référence ») sont disponibles en un clic dans l'interface (onglet « Séquence automatique » : profil, palier 10 min / 30 min / 2 h / Qualification Proto 8 h, mode parallèle ou séquentiel, option performance en fin, multi-disques par cases à cocher) et s'enregistrent dans `~/.benchsuite/suites/`. Un seul relevé électronique + inventaire couvre le groupe ; une panne matérielle critique ou un arrêt stoppe tous les tests du groupe. Deux tests GPU, ou deux tests fio sur le même disque, dans un même groupe se partagent la ressource : les mesures sont faussées (avertissement affiché).
 
 ## Machine déjà configurée : aucune installation, guide d'installation
 

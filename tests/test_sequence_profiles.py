@@ -10,11 +10,57 @@ from core.runner import list_suites, load_suite, parallel_conflicts, validate_st
 class TestSequenceProfiles(unittest.TestCase):
     def test_shipped_profile_suites_exist_and_validate(self):
         ids = {s["id"] for s in list_suites()}
-        for sid in ("cpu_ram_gpu_ssd", "cpu_ram_gpu", "cpu_ram_ssd"):
+        for sid in (
+            "cpu_ram_gpu_ssd", "cpu_ram_gpu", "cpu_ram_ssd",
+            "qualification_proto_complet", "qualification_proto_gpu", "qualification_proto_ssd",
+        ):
             self.assertIn(sid, ids)
             suite = load_suite(sid)
             errs = validate_steps(suite["steps"])
             self.assertEqual(errs, [], msg=f"Suite {sid} invalide : {errs}")
+
+    def test_proto_8h_tier_duration_and_reference_comparison(self):
+        import os
+        import shutil
+        import tempfile
+        from unittest.mock import patch
+        from core.result import BenchmarkResult
+        from core import verdict as vd
+
+        spec = cp.build_profile_blocks("cpu_ram_gpu_ssd", tier="proto_8h", mode="par", include_perf=False)
+        est = cp.estimate_blocks_s(spec["blocks"])
+        # 6 h (21600) + 60 s pause + 1 h VRAM (3600) + 1 h CRC (3600) = 28860 s (~8 h)
+        self.assertEqual(est["seconds"], 28860)
+
+        tmp = tempfile.mkdtemp(prefix="benchsuite_ref_test_")
+        try:
+            ref_results = [
+                BenchmarkResult("GPU gpu-fryer", "GPU", 40.0, "TFLOPS", 21600.0, "", status="ok",
+                                metrics={"gpu0_temp_hotspot_max_c": 78.0, "gpu0_delta_hotspot_moy_c": 8.0}),
+            ]
+            ref = vd.build_reference("proto_srv_a", ref_results, snapshot={}, meta={"model": "ProtoA"}, tolerance_pct=5.0)
+            with patch.object(vd, "REF_DIR", tmp):
+                saved_path = vd.save_reference(ref)
+                self.assertTrue(os.path.isfile(saved_path))
+                self.assertIn("proto_srv_a", vd.list_references())
+                loaded = vd.load_reference("proto_srv_a")
+
+            # Serveur suivant plus lent (-25 %) -> doit échouer face à la référence
+            test_results = [
+                BenchmarkResult("GPU gpu-fryer", "GPU", 30.0, "TFLOPS", 21600.0, "", status="ok",
+                                metrics={"gpu0_temp_hotspot_max_c": 79.0, "gpu0_delta_hotspot_moy_c": 8.5}),
+            ]
+            run_dir = os.path.join(tmp, "run")
+            os.makedirs(run_dir, exist_ok=True)
+            meta = {"system_name": "srv_prod_01"}
+            fin = cp.finalize_campaign(test_results, run_dir, meta, sysinfo={}, inv_before=None, reference=loaded)
+            v = fin["verdict"]
+            self.assertIsNotNone(v)
+            self.assertEqual(meta.get("reference_name"), "proto_srv_a")
+            self.assertTrue(any("référence" in s for s in v["sources"]))
+            self.assertEqual(v["status"], "NON_CONFORME")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_select_gpu_tools_fallback_chain(self):
         # NVIDIA complet

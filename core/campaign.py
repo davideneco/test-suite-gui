@@ -255,6 +255,15 @@ DURATION_TIERS = (
         "stress_id": "mix_4h",
         "cooldown_s": 60,
     },
+    {
+        "id": "proto_8h",
+        "label": "Qualification Proto (8 h)",
+        "burn_s": 21600,
+        "vram_s": 3600,
+        "crc_s": 3600,
+        "stress_id": "mix_4h",
+        "cooldown_s": 60,
+    },
 )
 
 
@@ -441,8 +450,8 @@ def make_run_dir(out_dir: str, meta: Dict, suite_id: str) -> str:
 
 
 def finalize_campaign(results: List, run_dir: str, meta: Dict, sysinfo: Optional[Dict],
-                      inv_before: Optional[Dict] = None) -> Dict:
-    """Après les tests : inventaire de fin + comparaison, verdict, rapports HTML/PDF/JSON/CSV.
+                      inv_before: Optional[Dict] = None, reference: Optional[Dict] = None) -> Dict:
+    """Après les tests : inventaire de fin + comparaison, verdict (avec référence éventuelle), rapports HTML/PDF/JSON/CSV.
 
     Retourne {'verdict': …, 'inventory_diff': …, 'paths': {format: chemin}, 'errors': [...]} (jamais d'exception).
     """
@@ -463,7 +472,11 @@ def finalize_campaign(results: List, run_dir: str, meta: Dict, sysinfo: Optional
         return out
     try:
         from core import verdict as vd
-        out["verdict"] = vd.compute_verdict(results, sysinfo or {}, inventory_diff=out["inventory_diff"])
+        if isinstance(reference, dict) and reference.get("name"):
+            meta["reference_name"] = reference["name"]
+        out["verdict"] = vd.compute_verdict(
+            results, sysinfo or {}, reference=reference, inventory_diff=out["inventory_diff"]
+        )
         meta["verdict"] = out["verdict"]
     except Exception as exc:
         out["errors"].append(f"verdict : {exc}")
