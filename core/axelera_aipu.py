@@ -428,11 +428,41 @@ def sdk_status() -> Dict:
         "tools": tools,
         "axdevice_error": _LAST_AXDEVICE_ERROR,
         "axmonitor_error": _AXMONITOR_UNUSABLE,
+        "axsystemserver_address": detect_axsystemserver_address(),
         "axsystemserver_active": _is_service_active("axsystemserver"),
         "axsystemserver_installed": os.path.exists("/usr/lib/systemd/system/axsystemserver.service")
         or os.path.exists("/etc/systemd/system/axsystemserver.service")
         or any(os.path.exists(os.path.join(rt, "lib/systemd/system/axsystemserver.service")) for rt in _opt_runtime_dirs()),
     }
+
+
+def detect_axsystemserver_address() -> str:
+    """Détermine l'adresse `host:port` d'axsystemserver (config, drop-in systemd, service ou défaut 127.0.0.1:5555)."""
+    cfg_addr = str(get_config().get("server_address") or "").strip()
+    if cfg_addr:
+        return cfg_addr
+
+    unit_files = sorted(glob.glob("/etc/systemd/system/axsystemserver.service.d/*.conf"), reverse=True) + [
+        "/etc/systemd/system/axsystemserver.service",
+        "/usr/lib/systemd/system/axsystemserver.service",
+        "/lib/systemd/system/axsystemserver.service",
+    ]
+    for path in unit_files:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+        except Exception:
+            continue
+        matches = re.findall(r"--bind\s+[\"']?([*0-9a-zA-Z.:_-]+:\d+)[\"']?", txt)
+        if matches:
+            raw = matches[-1]
+            host, port = raw.rsplit(":", 1)
+            if host in ("*", "0.0.0.0", ""):
+                host = "127.0.0.1"
+            return f"{host}:{port}"
+    return "127.0.0.1:5555"
 
 
 def _is_service_active(name: str) -> bool:
@@ -845,75 +875,247 @@ def enrich(gpu: Dict) -> None:
 def parse_axmonitor_print(text: str) -> Dict[int, Dict]:
     """Parse la sortie texte de `axmonitor --ui console -c print`.
 
-    Gère les variantes de mise en forme tabulaire / sections DEV0, DEV1 ou Device 0.
-    Retourne {device_idx: {temp_c, temp_cores, power_w, clock_mhz, mvm_pct, kps, ddr_used_mb, pcie_bw_mbs}}.
+    Gère fidèlement la sortie structurée du Voyager SDK v1.9.0 (# Device N: ...,
+    Sys-core, AI-core 0..7, Board Sensor, INA236 sensor 0/1, Memory, PCIe DMA Info)
+    ainsi que les sorties tabulaires/compactes historiques (DEV0 / Core Temp / Power).
     """
     devices: Dict[int, Dict] = {}
     if not text or not text.strip():
         return devices
+
+    # Accumulateurs structurés par périphérique
+    acc: Dict[int, Dict] = {}
     cur_idx = 0
+    section = ""
+
+    def _acc(idx: int) -> Dict:
+        return acc.setdefault(idx, {
+            "core_temps": [],
+            "board_temps": [],
+            "sys_temp": None,
+            "aicore_clks": [],
+            "kps_vals": [],
+            "mvm_avgs": [],
+            "ina_powers": [],
+            "throttle": 0,
+        })
+
     for raw in text.splitlines():
         line = raw.strip()
-        if not line:
+        if not line or line.startswith("axmonitor>"):
             continue
-        dm = re.search(r"\b(?:DEV|Device)\s*(\d+)\b", line, re.I)
-        if dm and (line.upper().startswith(("DEV", "DEVICE")) or "===" in line or "---" in line or ":" in line):
-            cur_idx = int(dm.group(1))
-        d = devices.setdefault(cur_idx, {})
 
-        # Températures : ex. "Core Temp: 42.5 C", "Temp: 41°C", "core_temps=[35,34,34,35,34]"
+        # En-tête de périphérique : "# Device 0: metis-0:3:0", "Device 0:", "DEV0"
+        dm = re.match(r"^(?:#\s*)?(?:DEV|Device)\s*(\d+)\b(?:\s*[:=]\s*(\S+))?", line, re.I)
+        if dm and not re.match(r"^Device\s+(?:Timestamp|Version|Configuration)\b", line, re.I):
+            cur_idx = int(dm.group(1))
+            d = devices.setdefault(cur_idx, {})
+            if dm.group(2) and dm.group(2).startswith("metis-"):
+                d["name"] = dm.group(2)
+            _acc(cur_idx)
+            section = ""
+            continue
+
+        # Autres commentaires (# Thermal Management:, # Power Control Loop:)
+        if line.startswith("#"):
+            low = line.lower()
+            if "thermal management" in low:
+                section = "config_thermal"
+            elif "power control loop" in low:
+                section = "config_power"
+            continue
+
+        d = devices.setdefault(cur_idx, {})
+        st = _acc(cur_idx)
+        low = line.lower()
+
+        # En-têtes de sous-sections SDK 1.9.0
+        if re.match(r"^Device\s+(?:Version|Configuration)\s*:$", line, re.I):
+            section = "config"
+            continue
+        if re.match(r"^Sys-core\s*:$", line, re.I):
+            section = "sys_core"
+            continue
+        if re.match(r"^AI-core\s+\d+\s*:$", line, re.I):
+            section = "ai_core"
+            continue
+        if re.match(r"^Board\s+Sensor\b", line, re.I):
+            section = "board_sensor"
+            continue
+        if re.match(r"^INA236\s+sensor\b", line, re.I):
+            section = "ina236"
+            continue
+        if re.match(r"^Context\s+\d+\s*:$", line, re.I):
+            section = "context"
+            continue
+        if re.match(r"^Memory\s*:$", line, re.I):
+            section = "memory"
+            continue
+        if re.match(r"^PCIe\s+DMA\s+Info\s*:$", line, re.I):
+            section = "pcie"
+            continue
+        if re.match(r"^Processes\s*:$", line, re.I):
+            section = "processes"
+            continue
+
+        # Ignorer les seuils statiques de Device Configuration / Power Control Loop
+        if section in ("config", "config_thermal", "config_power"):
+            bm = re.match(r"^Board\s+Type\s*:\s*(.+)$", line, re.I)
+            if bm and bm.group(1).strip().upper() != "N/A":
+                d["board_type"] = bm.group(1).strip()
+            plm = re.match(r"^Power\s+Limit\s*:\s*([\d.]+)\s*W", line, re.I)
+            if plm and float(plm.group(1)) > 0:
+                d["power_limit_w"] = float(plm.group(1))
+            continue
+
+        if "no data" in low:
+            continue
+
+        # Capteurs INA236 ("INA236 sensor 0: Average: 10.44 W")
+        if section == "ina236":
+            am = re.match(r"^Average\s*:\s*(\d+(?:\.\d+)?)\s*(mW|W)\b", line, re.I)
+            if am:
+                pw = float(am.group(1))
+                st["ina_powers"].append(pw / 1000.0 if am.group(2).lower() == "mw" else pw)
+            continue
+
+        # Sections AI-core / Sys-core / Board Sensor
+        if section in ("ai_core", "sys_core", "board_sensor"):
+            if re.match(r"^SW\s+Throttling\s+Active\s*:\s*Yes\b", line, re.I) or re.match(
+                r"^Frequency\s+Downscaling\s+Active\s*:\s*Yes\b", line, re.I
+            ):
+                st["throttle"] = 1
+            tm = re.match(r"^Temperature\s*:\s*(-?\d+(?:\.\d+)?)\s*°?\s*C\b", line, re.I)
+            if tm:
+                tv = float(tm.group(1))
+                if section == "ai_core":
+                    st["core_temps"].append(tv)
+                elif section == "sys_core":
+                    st["sys_temp"] = tv
+                else:
+                    st["board_temps"].append(tv)
+                continue
+            if section == "ai_core":
+                cm = re.match(r"^Clock\s+Frequency\s*:\s*(\d+(?:\.\d+)?)\s*(GHz|MHz)\b", line, re.I)
+                if cm:
+                    fv = float(cm.group(1)) * (1000.0 if cm.group(2).lower() == "ghz" else 1.0)
+                    st["aicore_clks"].append(fv)
+                    continue
+                km = re.match(r"^Kernels\s+Per\s+Second\s*\(KPS\)\s*:\s*(\d+(?:\.\d+)?)", line, re.I)
+                if km:
+                    st["kps_vals"].append(float(km.group(1)))
+                    continue
+                mm = re.match(r"^MVM\s+Average\s+Utilization\s*:\s*(\d+(?:\.\d+)?)\s*%", line, re.I)
+                if mm:
+                    st["mvm_avgs"].append(float(mm.group(1)))
+                    continue
+            continue
+
+        if section == "memory":
+            tm_m = re.match(r"^Total\s+DDR\s+Size\s*:\s*(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\b", line, re.I)
+            if tm_m:
+                mv = float(tm_m.group(1))
+                d["mem_mb"] = int(round(mv * 1024.0 if tm_m.group(2).lower().startswith("g") else mv))
+                continue
+            um_m = re.match(r"^Used\s+DDR\s+Size\s*:\s*(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\b", line, re.I)
+            if um_m:
+                mv = float(um_m.group(1))
+                d["ddr_used_mb"] = round(mv * 1024.0 if um_m.group(2).lower().startswith("g") else mv, 1)
+                continue
+            bm_m = re.match(r"^DDR\s+Total\s+Bandwidth\s*:\s*(\d+(?:\.\d+)?)\s*(GB/s|MB/s)\b", line, re.I)
+            if bm_m:
+                bv = float(bm_m.group(1))
+                d["ddr_bw_mbs"] = round(bv * 1000.0 if bm_m.group(2).lower().startswith("g") else bv, 1)
+                continue
+            continue
+
+        if section == "pcie":
+            bwm = re.search(r"(\d+(?:\.\d+)?)\s*(GB/s|MB/s)\b", line, re.I)
+            if bwm and "(max 0" not in low:
+                bv = float(bwm.group(1))
+                val_mbs = round(bv * 1000.0 if bwm.group(2).lower().startswith("g") else bv, 1)
+                if val_mbs > 0:
+                    d["pcie_bw_mbs"] = val_mbs
+            continue
+
+        # Repli pour formats compacts / simples (ex. tests ou anciennes versions)
         cm = re.search(r"core_temps\s*=\s*\[([^\]]+)\]", line, re.I)
         if cm:
             vals = [float(x.strip()) for x in cm.group(1).split(",") if re.match(r"^-?\d+(?:\.\d+)?$", x.strip())]
             if vals:
                 d["temp_cores"] = vals
                 d["temp_c"] = max(vals)
-        elif re.search(r"(?:temp|temperature)", line, re.I):
+        elif re.search(r"(?:temp|temperature)", line, re.I) and "threshold" not in low:
             temps = [float(x) for x in re.findall(r"(-?\d+(?:\.\d+)?)\s*°?\s*C\b", line, re.I)]
             if temps:
                 d["temp_c"] = max(temps) if len(temps) > 1 else temps[0]
                 if len(temps) > 1:
                     d["temp_cores"] = temps
 
-        # Puissance : ex. "Power: 8.4 W"
-        if re.search(r"\bpower\b", line, re.I):
+        if re.search(r"\bpower\b", line, re.I) and "limit" not in low:
             pm = re.search(r"(\d+(?:\.\d+)?)\s*(mW|W)\b", line, re.I)
             if pm:
                 pw = float(pm.group(1))
                 d["power_w"] = round(pw / 1000.0, 2) if pm.group(2).lower() == "mw" else round(pw, 2)
 
-        # Horloge : ex. "Clock: 800 MHz"
-        if re.search(r"\b(?:clock|freq|frequency)\b", line, re.I):
+        if re.search(r"\b(?:clock|freq|frequency)\b", line, re.I) and "downscal" not in low:
             fm = re.search(r"(\d+(?:\.\d+)?)\s*(GHz|MHz)\b", line, re.I)
             if fm:
                 fv = float(fm.group(1))
                 d["clock_mhz"] = round(fv * 1000.0 if fm.group(2).lower() == "ghz" else fv, 1)
 
-        # Utilisation MVM : ex. "MVM: 98.5 %" / "MVM utilization: 100%"
-        if re.search(r"\bmvm\b", line, re.I):
+        if re.search(r"\bmvm\b", line, re.I) and "limit" not in low:
             mm = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
             if mm:
                 d["mvm_pct"] = float(mm.group(1))
 
-        # KPS / FPS : ex. "KPS: 1450" / "Total KPS: 420.5"
         if re.search(r"\b(?:kps|fps)\b", line, re.I):
             km = re.search(r"(\d+(?:\.\d+)?)\s*(?:kps|fps)?\b", line.split(":", 1)[-1] if ":" in line else line, re.I)
             if km:
                 d["kps"] = float(km.group(1))
 
-        # Mémoire DDR : ex. "DDR: 512 MB / 4096 MB" ou "Memory: 1.2 GiB"
-        if re.search(r"\b(?:ddr|memory|mem)\b", line, re.I):
+        if re.search(r"\b(?:ddr|memory|mem)\b", line, re.I) and "total" not in low:
             dm_mem = re.search(r"(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\b", line, re.I)
             if dm_mem:
                 mv = float(dm_mem.group(1))
                 d["ddr_used_mb"] = round(mv * 1024.0 if dm_mem.group(2).lower().startswith("g") else mv, 1)
 
-        # PCIe DMA bandwidth : ex. "PCIe: 1250.4 MB/s"
         if re.search(r"\b(?:pcie|dma)\b", line, re.I):
             bwm = re.search(r"(\d+(?:\.\d+)?)\s*(GB/s|MB/s)\b", line, re.I)
             if bwm:
                 bv = float(bwm.group(1))
                 d["pcie_bw_mbs"] = round(bv * 1000.0 if bwm.group(2).lower().startswith("g") else bv, 1)
+
+    # Consolidation des accumulateurs structurés v1.9.0
+    for idx, st in acc.items():
+        d = devices.setdefault(idx, {})
+        all_t = list(st["core_temps"])
+        if not all_t and st["sys_temp"] is not None:
+            all_t = [st["sys_temp"]]
+        if st["core_temps"]:
+            d["temp_cores"] = st["core_temps"]
+        elif st["board_temps"]:
+            d["temp_cores"] = st["board_temps"]
+        if all_t or st["board_temps"]:
+            d["temp_c"] = max(all_t + st["board_temps"])
+        if st["board_temps"]:
+            d["board_temp_c"] = max(st["board_temps"])
+        if st["ina_powers"]:
+            d["power_w"] = round(sum(st["ina_powers"]), 2)
+            d["ina236_sensors"] = [round(p, 2) for p in st["ina_powers"]]
+        if st["aicore_clks"]:
+            d["clock_mhz"] = round(sum(st["aicore_clks"]) / len(st["aicore_clks"]), 1)
+            clks = st["aicore_clks"]
+            if len(set(clks)) == 1:
+                d["core_clocks"] = f"aicore {clks[0]:.0f}MHz"
+            else:
+                d["core_clocks"] = "aicore " + "/".join(f"{c:.0f}" for c in clks) + "MHz"
+        if st["kps_vals"]:
+            d["kps"] = round(sum(st["kps_vals"]), 1)
+        if st["mvm_avgs"]:
+            d["mvm_pct"] = round(sum(st["mvm_avgs"]) / len(st["mvm_avgs"]), 1)
+        if st["throttle"]:
+            d["throttle_thermal"] = 1
 
     return {k: v for k, v in devices.items() if v}
 
@@ -1024,36 +1226,16 @@ def parse_axcmd_telemetry(text: str) -> Dict:
     return out
 
 
-def poll_telemetry(timeout: float = 2.5, server_address: str = "127.0.0.1:5555") -> Dict:
-    """Collecte la télémétrie courante de toutes les cartes Axelera (axmonitor + axdevice + axcmd + hwmon)."""
+def poll_telemetry(timeout: float = 2.5, server_address: Optional[str] = None) -> Dict:
+    """Collecte la télémétrie courante de toutes les cartes Axelera (axdevice + axmonitor + axcmd + hwmon)."""
     global _LAST_TELEM_ERROR, _AXMONITOR_UNUSABLE
     devices: Dict[int, Dict] = {}
     source_parts: List[str] = []
     server_ok = False
     err = ""
+    addr = server_address or detect_axsystemserver_address()
 
-    # 1. axmonitor one-shot (si installé, exécutable et axsystemserver actif)
-    axmon = find_tool("axmonitor")
-    if axmon and not _AXMONITOR_UNUSABLE:
-        rc, out, serr = _run(
-            [axmon, "--server-address", server_address, "--ui", "console", "-c", "print"],
-            timeout=timeout,
-        )
-        if rc == 0 and out:
-            parsed = parse_axmonitor_print(out)
-            if parsed:
-                server_ok = True
-                source_parts.append("axmonitor")
-                for idx, vals in parsed.items():
-                    devices.setdefault(idx, {}).update(vals)
-        elif serr:
-            first_line = serr.splitlines()[0][:180]
-            if "error while loading shared libraries" in serr or "cannot open shared object file" in serr:
-                _AXMONITOR_UNUSABLE = first_line
-            else:
-                err = first_line[:140]
-
-    # 2. axdevice (modèle, BDF, firmware, MVM % et profil horloge)
+    # 1. axdevice d'abord pour connaître exactement le nombre de cartes actives (DEV0..DEVn-1)
     axdev = find_tool("axdevice")
     ax_items: List[Dict] = []
     if axdev:
@@ -1064,9 +1246,9 @@ def poll_telemetry(timeout: float = 2.5, server_address: str = "127.0.0.1:5555")
             for item in ax_items:
                 idx = item["index"]
                 d = devices.setdefault(idx, {})
-                if item.get("clock_mhz") is not None and "clock_mhz" not in d:
+                if item.get("clock_mhz") is not None:
                     d["clock_mhz"] = float(item["clock_mhz"])
-                if item.get("mvm_pct") is not None and "mvm_pct" not in d:
+                if item.get("mvm_pct") is not None:
                     d["mvm_pct"] = float(item["mvm_pct"])
                 d["model"] = item.get("model", "")
                 d["name"] = item.get("name", "")
@@ -1074,14 +1256,43 @@ def poll_telemetry(timeout: float = 2.5, server_address: str = "127.0.0.1:5555")
                 d["mem_mb"] = item.get("mem_mb")
                 d["flver"] = item.get("flver", "")
                 d["bcver"] = item.get("bcver", "")
-        elif derr and not err:
+        elif derr:
             err = derr.splitlines()[0][:140]
 
-    # 3. axcmd (repli natif SDK 1.9+ : horloges réelles aicore0..3 + température board controller)
-    # Note : axcmd n'exécute qu'une action par appel (if/else if C), il faut séparer --clock-all-actual et --board-temp.
+    # 2. axmonitor one-shot (si installé, exécutable et axsystemserver actif) avec --topics DEV0..DEVn-1
+    axmon = find_tool("axmonitor")
+    if axmon and not _AXMONITOR_UNUSABLE:
+        cmd_mon = [axmon, "--server-address", addr]
+        n_devs = len(ax_items)
+        if n_devs > 0:
+            cmd_mon.append("--topics")
+            cmd_mon.extend(f"DEV{i}" for i in range(n_devs))
+        cmd_mon.extend(["--ui", "console", "-c", "print"])
+        rc, out, serr = _run(cmd_mon, timeout=max(timeout, 3.0))
+        if rc == 0 and out:
+            parsed = parse_axmonitor_print(out)
+            if parsed:
+                server_ok = True
+                source_parts.insert(0, "axmonitor")
+                for idx, vals in parsed.items():
+                    devices.setdefault(idx, {}).update(vals)
+        elif serr:
+            first_line = serr.splitlines()[0][:180]
+            if "error while loading shared libraries" in serr or "cannot open shared object file" in serr:
+                _AXMONITOR_UNUSABLE = first_line
+            else:
+                err = first_line[:140]
+
+    # 3. axcmd uniquement en repli si axmonitor n'a pas remonté temp_c / horloge réelle
     axcmd_bin = find_tool("axcmd")
-    axcmd_used = False
-    if axcmd_bin and ax_items:
+    missing_live = [
+        item for item in ax_items
+        if item.get("name") and (
+            "temp_c" not in devices.get(item["index"], {})
+            or "core_clocks" not in devices.get(item["index"], {})
+        )
+    ]
+    if axcmd_bin and missing_live and not server_ok:
         def _query_one_axcmd(item: Dict) -> Tuple[int, Dict]:
             idx = item["index"]
             dname = item.get("name") or ""
@@ -1102,8 +1313,9 @@ def poll_telemetry(timeout: float = 2.5, server_address: str = "127.0.0.1:5555")
             return idx, parse_axcmd_telemetry("\n".join(combined_parts))
 
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(8, len(ax_items))) as pool:
-            for idx, parsed_c in pool.map(_query_one_axcmd, ax_items):
+        axcmd_used = False
+        with ThreadPoolExecutor(max_workers=min(8, len(missing_live))) as pool:
+            for idx, parsed_c in pool.map(_query_one_axcmd, missing_live):
                 if not parsed_c:
                     continue
                 axcmd_used = True
@@ -1151,9 +1363,9 @@ def poll_telemetry(timeout: float = 2.5, server_address: str = "127.0.0.1:5555")
 class AxeleraSampler:
     """Échantillonne la télémétrie Axelera en arrière-plan (≈ 1 Hz) pour ne pas bloquer le benchmark."""
 
-    def __init__(self, interval_s: float = 1.0, server_address: str = "127.0.0.1:5555"):
+    def __init__(self, interval_s: float = 1.0, server_address: Optional[str] = None):
         self._interval_s = max(0.5, float(interval_s))
-        self._server_address = server_address
+        self._server_address = server_address or detect_axsystemserver_address()
         self._stop = threading.Event()
         self.ready = threading.Event()
         self._lock = threading.Lock()

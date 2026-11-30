@@ -351,6 +351,177 @@ class TestAxeleraFunctionalMock(unittest.TestCase):
             self.assertIn("libprotobuf.so.23", st["axmonitor_error"])
             ax.forget_cache()
 
+    def test_axmonitor_1_9_real_output_and_custom_port(self):
+        ax.forget_cache()
+        sample = """
+# Device 0: metis-0:3:0
+Device Configuration:
+  Board Type: 150p
+  Thermal Control Loop:
+    HW Throttling Temp Threshold: 105
+  Power Control Loop:
+    Power Limit: 0.00 W
+    MVM Limit (pwr): 0 %
+Sys-core:
+  Temperature: 31°C
+  SW Throttling Active: No
+AI-core 0:
+  Temperature: 31°C
+  Clock Frequency: 50 MHz
+  Frequency Downscaling Active: No
+  Kernels Per Second (KPS): 0
+  MVM Average Utilization: 0.0%
+  MVM Utilization Limit: 100%
+AI-core 1:
+  Temperature: 31°C
+  Clock Frequency: 50 MHz
+  Kernels Per Second (KPS): 0
+  MVM Average Utilization: 0.0%
+AI-core 2:
+  Temperature: 31°C
+  Clock Frequency: 50 MHz
+  Kernels Per Second (KPS): 0
+  MVM Average Utilization: 0.0%
+AI-core 3:
+  Temperature: 31°C
+  Clock Frequency: 50 MHz
+  Kernels Per Second (KPS): 0
+  MVM Average Utilization: 0.0%
+AI-core 4:
+  Temperature: No data
+  MVM Utilization Limit: 0%
+Board Sensor TMP175_1:
+  Temperature: 31°C
+Board Sensor TMP175_2:
+  Temperature: 30°C
+Board Sensor EMC1402:
+  Temperature: 35°C
+INA236 sensor 0:
+  Average: 10.44 W
+INA236 sensor 1:
+  Average: 12.33 W
+Memory:
+  Total DDR Size: 16384 MB
+  Used DDR Size: 0 MB
+  DDR Total Bandwidth: 0 MB/s
+PCIe DMA Info:
+  Link: Gen0 x0 (max 0 MB/s)
+
+# Device 4: metis-0:7:0
+Device Configuration:
+  Board Type: 110m
+AI-core 0:
+  Temperature: 30°C
+  Clock Frequency: 50 MHz
+  MVM Average Utilization: 0.0%
+AI-core 1:
+  Temperature: 29°C
+  Clock Frequency: 50 MHz
+AI-core 2:
+  Temperature: 30°C
+  Clock Frequency: 50 MHz
+AI-core 3:
+  Temperature: 31°C
+  Clock Frequency: 50 MHz
+Board Sensor temp_sensor0@48:
+  Temperature: 31°C
+Memory:
+  Total DDR Size: 1024 MB
+  Used DDR Size: 0 MB
+
+# Device 5: metis-0:a:0
+Device Configuration:
+  Board Type: 130p
+AI-core 0:
+  Temperature: 25°C
+  Clock Frequency: 50 MHz
+AI-core 1:
+  Temperature: 25°C
+  Clock Frequency: 50 MHz
+AI-core 2:
+  Temperature: 26°C
+  Clock Frequency: 50 MHz
+AI-core 3:
+  Temperature: 25°C
+  Clock Frequency: 50 MHz
+Board Sensor tmp175@48:
+  Temperature: 25°C
+Board Sensor tmp175@49:
+  Temperature: 25°C
+Memory:
+  Total DDR Size: 4096 MB
+  Used DDR Size: 0 MB
+"""
+        parsed = ax.parse_axmonitor_print(sample)
+        d0 = parsed[0]
+        self.assertEqual(d0["board_type"], "150p")
+        self.assertAlmostEqual(d0["power_w"], 22.77)
+        self.assertEqual(d0["ina236_sensors"], [10.44, 12.33])
+        self.assertEqual(d0["temp_cores"], [31.0, 31.0, 31.0, 31.0])
+        self.assertEqual(d0["board_temp_c"], 35.0)
+        self.assertEqual(d0["temp_c"], 35.0)
+        self.assertEqual(d0["clock_mhz"], 50.0)
+        self.assertEqual(d0["mvm_pct"], 0.0)
+        self.assertEqual(d0["kps"], 0.0)
+        self.assertEqual(d0["mem_mb"], 16384)
+        self.assertEqual(d0["ddr_used_mb"], 0.0)
+        self.assertEqual(d0["ddr_bw_mbs"], 0.0)
+        self.assertNotIn("pcie_bw_mbs", d0)
+        self.assertNotIn("throttle_thermal", d0)
+
+        d4 = parsed[4]
+        self.assertEqual(d4["board_type"], "110m")
+        self.assertEqual(d4["temp_cores"], [30.0, 29.0, 30.0, 31.0])
+        self.assertEqual(d4["board_temp_c"], 31.0)
+        self.assertEqual(d4["temp_c"], 31.0)
+        self.assertEqual(d4["mem_mb"], 1024)
+
+        d5 = parsed[5]
+        self.assertEqual(d5["board_type"], "130p")
+        self.assertEqual(d5["temp_cores"], [25.0, 25.0, 26.0, 25.0])
+        self.assertEqual(d5["board_temp_c"], 25.0)
+        self.assertEqual(d5["temp_c"], 26.0)
+        self.assertEqual(d5["mem_mb"], 4096)
+
+        with tempfile.TemporaryDirectory() as td:
+            conf = os.path.join(td, "port.conf")
+            with open(conf, "w", encoding="utf-8") as f:
+                f.write('[Service]\nExecStart=\nExecStart=/opt/axelera/runtime-1.9.0-1/bin/axsystemserver --bind "127.0.0.1:5556"\n')
+            with patch("core.axelera_aipu.get_config", return_value={}), \
+                 patch("core.axelera_aipu.glob.glob", return_value=[conf]):
+                self.assertEqual(ax.detect_axsystemserver_address(), "127.0.0.1:5556")
+
+        seen_cmd = []
+
+        def fake_run(cmd, timeout=5.0, cwd=None, env=None):
+            exe = os.path.basename(cmd[0])
+            if exe == "axdevice":
+                return 0, (
+                    "Device 0: metis-0:3:0 part of 150p 16GiB flver=1.6.0 clock=800MHz mvm=100%\n"
+                    "Device 5: metis-0:a:0 pcie 4GiB flver=1.6.0 clock=800MHz mvm=100%\n"
+                ), ""
+            if exe == "axmonitor":
+                seen_cmd.append(list(cmd))
+                return 0, sample, ""
+            return 0, "", ""
+
+        with patch("core.axelera_aipu.find_tool", side_effect=lambda n: f"/fake/{n}" if n in ("axmonitor", "axdevice") else ""), \
+             patch("core.axelera_aipu._run", side_effect=fake_run), \
+             patch("core.axelera_aipu.detect_axsystemserver_address", return_value="127.0.0.1:5556"), \
+             patch("core.axelera_aipu.pci_devices", return_value=[]):
+            telem = ax.poll_telemetry(timeout=2.0)
+            self.assertIn("axmonitor", telem["source"])
+            self.assertTrue(telem["server_ok"])
+            self.assertTrue(seen_cmd)
+            cmd0 = seen_cmd[0]
+            self.assertIn("--server-address", cmd0)
+            self.assertEqual(cmd0[cmd0.index("--server-address") + 1], "127.0.0.1:5556")
+            self.assertIn("--topics", cmd0)
+            t_idx = cmd0.index("--topics")
+            self.assertEqual(cmd0[t_idx + 1:t_idx + 3], ["DEV0", "DEV1"])
+            self.assertAlmostEqual(telem["devices"][0]["power_w"], 22.77)
+            self.assertEqual(telem["devices"][5]["board_type"], "130p")
+
 
 if __name__ == "__main__":
     unittest.main()

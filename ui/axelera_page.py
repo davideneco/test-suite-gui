@@ -789,7 +789,11 @@ class AxeleraPage(Gtk.Box):
         if st.get("axmonitor_error"):
             srv_txt = "télémétrie axcmd (axmonitor incompatible)"
         else:
-            srv_txt = "axsystemserver actif" if st.get("axsystemserver_active") else "axsystemserver inactif"
+            addr = st.get("axsystemserver_address") or "127.0.0.1:5555"
+            port_suffix = (f" (:{addr.rsplit(':', 1)[-1]})"
+                           if ":" in addr and not addr.endswith(":5555") else "")
+            srv_txt = (f"axsystemserver actif{port_suffix}" if st.get("axsystemserver_active")
+                       else "axsystemserver inactif")
         self._sdk_badge.set_text(f"{drv_txt} · {sdk_txt} · {srv_txt}")
 
         # Bandeau avertissement détaillé et actionnable
@@ -959,7 +963,10 @@ class AxeleraPage(Gtk.Box):
             self._bar_temp.set_text("Aucune carte Axelera détectée")
             return
 
+        btype = td.get("board_type") or (dev_info or {}).get("board_type") or ""
         model = td.get("model") or (dev_info or {}).get("model") or "Metis AIPU"
+        if model.lower() == "pcie" and btype and btype != "N/A":
+            model = btype
         name = td.get("name") or (dev_info or {}).get("name") or ""
         self._tv["model"].set_text(f"{model}" + (f" ({name})" if name else ""))
 
@@ -968,7 +975,6 @@ class AxeleraPage(Gtk.Box):
         flver = td.get("flver") or (dev_info or {}).get("flver") or ""
         bcver = td.get("bcver") or (dev_info or {}).get("bcver") or ""
         rt_fw = (dev_info or {}).get("runtime_fw") or ""
-        btype = (dev_info or {}).get("board_type") or ""
         fw_parts = [f"{drv}" + (f" {drv_v}" if drv_v else "")]
         if btype and btype != "N/A":
             fw_parts.append(btype)
