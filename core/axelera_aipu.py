@@ -829,6 +829,233 @@ def _short_bdf(bdf: str) -> str:
     return ":".join(parts[-2:]) if len(parts) >= 2 else ""
 
 
+def _pci_switch_parent(bdf: str) -> str:
+    """Identifie le pont/switch PCIe parent commun (ex. Switchtec sur 150p) via sysfs."""
+    if not bdf:
+        return ""
+    sys_p = f"/sys/bus/pci/devices/{bdf.strip().lower()}"
+    if not os.path.exists(sys_p):
+        return ""
+    try:
+        real = os.path.realpath(sys_p)
+        switch_up = os.path.dirname(os.path.dirname(real))
+        base = os.path.basename(switch_up)
+        if re.match(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$", base):
+            return base.lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _resolved_board_model(dev: Dict, telem: Optional[Dict] = None) -> str:
+    """Résout le nom de modèle lisible d'une puce (remplace `pcie` par `board_type` ex. `130p`)."""
+    raw = str(dev.get("model") or "").strip()
+    td = ((telem or {}).get("devices") or {}).get(dev.get("index"), {})
+    btype = str(td.get("board_type") or dev.get("board_type") or "").strip()
+    if raw.lower() == "pcie" and btype and btype.upper() != "N/A":
+        return btype
+    if "150p" in raw.lower() or btype.lower() == "150p" or "4-metis" in raw.lower():
+        return "150p"
+    return raw or btype or "Metis"
+
+
+def group_physical_boards(devices: List[Dict], telem: Optional[Dict] = None) -> List[Dict]:
+    """Regroupe les 4 puces `part of 150p` d'une même carte physique Switchtec en une seule entrée.
+
+    Conserve chaque carte mono-puce (`110m`, `130p`, `113m`, `111c`) individuellement, et sépare
+    correctement plusieurs cartes `150p` via leur switch PCIe parent (ou par tranches de 4 sans sysfs).
+    """
+    if not devices:
+        return []
+    groups: List[Dict] = []
+    switch_to_group: Dict[str, Dict] = {}
+    fallback_150p_group: Optional[Dict] = None
+
+    def _add_to_150p(grp: Dict, d: Dict) -> None:
+        grp["devices"].append(d)
+        grp["indices"].append(int(d["index"]))
+        if d.get("axdevice_ok", True):
+            grp["active_indices"].append(int(d["index"]))
+        if d.get("name"):
+            grp["names"].append(d["name"])
+        if d.get("bdf"):
+            grp["bdfs"].append(d["bdf"])
+        grp["axdevice_ok"] = grp["axdevice_ok"] or bool(d.get("axdevice_ok", True))
+
+    for d in devices:
+        idx = int(d["index"])
+        model = _resolved_board_model(d, telem)
+        is_150p = model.lower() == "150p"
+        if is_150p:
+            sw = _pci_switch_parent(d.get("bdf", ""))
+            if sw:
+                grp = switch_to_group.get(sw)
+                if grp is None:
+                    grp = {
+                        "model": "150p",
+                        "is_group": True,
+                        "switch_parent": sw,
+                        "devices": [],
+                        "indices": [],
+                        "active_indices": [],
+                        "names": [],
+                        "bdfs": [],
+                        "axdevice_ok": False,
+                    }
+                    switch_to_group[sw] = grp
+                    groups.append(grp)
+                _add_to_150p(grp, d)
+            else:
+                if fallback_150p_group is None or len(fallback_150p_group["devices"]) >= 4:
+                    fallback_150p_group = {
+                        "model": "150p",
+                        "is_group": True,
+                        "switch_parent": "",
+                        "devices": [],
+                        "indices": [],
+                        "active_indices": [],
+                        "names": [],
+                        "bdfs": [],
+                        "axdevice_ok": False,
+                    }
+                    groups.append(fallback_150p_group)
+                _add_to_150p(fallback_150p_group, d)
+        else:
+            groups.append({
+                "model": model,
+                "is_group": False,
+                "switch_parent": "",
+                "devices": [d],
+                "indices": [idx],
+                "active_indices": [idx] if d.get("axdevice_ok", True) else [],
+                "names": [d.get("name", "")] if d.get("name") else [],
+                "bdfs": [d.get("bdf", "")] if d.get("bdf") else [],
+                "axdevice_ok": bool(d.get("axdevice_ok", True)),
+            })
+
+    for grp in groups:
+        idxs = grp["indices"]
+        act = grp["active_indices"]
+        grp["id"] = ",".join(str(i) for i in idxs)
+        grp["active_id"] = ",".join(str(i) for i in act)
+        grp["is_group"] = len(idxs) > 1
+        mems = [int(d["mem_mb"]) for d in grp["devices"] if d.get("mem_mb")]
+        grp["mem_mb"] = sum(mems) if mems else None
+        if len(idxs) > 1:
+            span = f"{idxs[0]}-{idxs[-1]}" if idxs == list(range(idxs[0], idxs[-1] + 1)) else ",".join(str(i) for i in idxs)
+            mem_go = f" · {grp['mem_mb'] // 1024} Go" if grp["mem_mb"] and grp["mem_mb"] >= 1024 else ""
+            if len(act) == len(idxs):
+                puce_txt = f"{len(idxs)} puces{mem_go}"
+            else:
+                puce_txt = f"{len(act)}/{len(idxs)} puces actives{mem_go}"
+            grp["label"] = f"[{span}] Axelera Server {grp['model']} ({puce_txt})"
+            grp["short_label"] = f"[{span}] {grp['model']} ({puce_txt})"
+        else:
+            d0 = grp["devices"][0]
+            nm = d0.get("name") or d0.get("bdf") or ""
+            bdf = d0.get("bdf") or nm
+            grp["label"] = f"[{idxs[0]}] {grp['model']}" + (f" — {nm}" if nm else "")
+            grp["short_label"] = f"[{idxs[0]}] {grp['model']}" + (f" ({bdf})" if bdf else "")
+    return groups
+
+
+def aggregate_board_telemetry(board: Dict, telem: Optional[Dict]) -> Dict:
+    """Agrège la télémétrie en direct de toutes les puces d'une carte physique (ex. les 4 puces d'une 150p)."""
+    devs_map = (telem or {}).get("devices") or {}
+    chips = board.get("devices") or []
+    indices = board.get("indices") or [d["index"] for d in chips]
+    rows = [(i, next((c for c in chips if c["index"] == i), {}), devs_map.get(i, {})) for i in indices]
+
+    out: Dict = {
+        "model": board.get("model") or "Metis",
+        "board_type": board.get("model") or "",
+        "is_group": len(indices) > 1,
+        "indices": indices,
+    }
+    names = [c.get("name") or td.get("name") for _, c, td in rows if (c.get("name") or td.get("name"))]
+    if len(names) > 1:
+        out["name"] = f"{len(indices)} puces : {names[0]} … {names[-1]}"
+    elif names:
+        out["name"] = names[0]
+
+    for key in ("driver", "driver_version", "flver", "bcver", "runtime_fw"):
+        val = next((td.get(key) or c.get(key) for _, c, td in rows if (td.get(key) or c.get(key))), "")
+        if val:
+            out[key] = val
+
+    # Température : max des puces + détail par puce [P0:36.0 · P1:31.0 · ...]
+    chip_temps: List[Tuple[int, float]] = []
+    for idx, _c, td in rows:
+        if td.get("temp_c") is not None:
+            chip_temps.append((idx, float(td["temp_c"])))
+    if chip_temps:
+        out["temp_c"] = max(t for _, t in chip_temps)
+        if len(chip_temps) > 1:
+            out["temp_detail"] = " · ".join(f"P{i}:{t:.0f}°" for i, t in chip_temps)
+        else:
+            tc = rows[0][2].get("temp_cores")
+            if tc:
+                out["temp_cores"] = tc
+
+    # Puissance totale carte (sur 150p, INA236 est exposé sur DEV0 et représente déjà toute la carte)
+    powers = [float(td["power_w"]) for _, _c, td in rows if td.get("power_w") is not None]
+    if powers:
+        out["power_w"] = round(sum(powers), 2)
+
+    # Horloges : moyenne + plage/résumé multi-puces
+    clks = [float(td.get("clock_mhz") or c.get("clock_mhz")) for _, c, td in rows if (td.get("clock_mhz") or c.get("clock_mhz"))]
+    if clks:
+        out["clock_mhz"] = round(sum(clks) / len(clks), 1)
+        if len(rows) > 1:
+            if len({int(round(x)) for x in clks}) == 1:
+                out["core_clocks"] = f"{len(clks)} puces @ {clks[0]:.0f}MHz"
+            else:
+                out["core_clocks"] = f"{min(clks):.0f}–{max(clks):.0f} MHz"
+        else:
+            cclk = rows[0][2].get("core_clocks") or rows[0][1].get("core_clocks") or ""
+            if cclk:
+                out["core_clocks"] = cclk
+
+    mvms = [
+        float(td["mvm_pct"] if td.get("mvm_pct") is not None else c["mvm_pct"])
+        for _, c, td in rows
+        if (td.get("mvm_pct") is not None or c.get("mvm_pct") is not None)
+    ]
+    if mvms:
+        out["mvm_pct"] = round(sum(mvms) / len(mvms), 1)
+
+    mems = [int(td.get("mem_mb") or c.get("mem_mb")) for _, c, td in rows if (td.get("mem_mb") or c.get("mem_mb"))]
+    if mems:
+        out["mem_mb"] = sum(mems)
+    ddrs = [float(td["ddr_used_mb"]) for _, _c, td in rows if td.get("ddr_used_mb") is not None]
+    if ddrs:
+        out["ddr_used_mb"] = round(sum(ddrs), 1)
+
+    kpss = [float(td["kps"]) for _, _c, td in rows if td.get("kps") is not None]
+    if kpss:
+        out["kps"] = round(sum(kpss), 1)
+    bws = [float(td["pcie_bw_mbs"]) for _, _c, td in rows if td.get("pcie_bw_mbs") is not None]
+    if bws:
+        out["pcie_bw_mbs"] = round(sum(bws), 1)
+
+    if any(td.get("throttle_thermal") for _, _c, td in rows):
+        out["throttle_thermal"] = 1
+
+    bdfs = [c.get("bdf") or td.get("bdf") for _, c, td in rows if (c.get("bdf") or td.get("bdf"))]
+    pgens = [c.get("pcie_gen") for _, c, _ in rows if c.get("pcie_gen")]
+    pws = [c.get("pcie_width") for _, c, _ in rows if c.get("pcie_width")]
+    if len(bdfs) > 1:
+        link = f"{len(bdfs)}× Gen{pgens[0]} x{pws[0]}" if pgens and pws else f"{len(bdfs)} endpoints"
+        out["pcie_summary"] = f"{bdfs[0]} … {bdfs[-1]} ({link})"
+    elif bdfs:
+        out["bdf"] = bdfs[0]
+        if pgens:
+            out["pcie_gen"] = pgens[0]
+        if pws:
+            out["pcie_width"] = pws[0]
+    return out
+
+
 def enrich(gpu: Dict) -> None:
     """Complète une fiche de `system_info.get_gpu_info()` pour une carte Axelera (lecture seule)."""
     try:
@@ -1630,27 +1857,47 @@ def _run_axdevice_cmd(args: List[str], timeout: float = 15.0) -> Tuple[bool, str
     return False, (err or out or f"axdevice code {rc}").strip()
 
 
+def _run_axdevice_for_targets(device: Optional[str | int], args: List[str], timeout: float = 15.0) -> Tuple[bool, str]:
+    raw = str(device).strip() if device is not None else ""
+    targets = [t.strip() for t in raw.split(",") if t.strip()] if "," in raw else [raw]
+    if len(targets) <= 1:
+        return _run_axdevice_cmd(_device_flag(device) + args, timeout=timeout)
+    ok_n = 0
+    last_msg = ""
+    for tgt in targets:
+        ok, msg = _run_axdevice_cmd(_device_flag(tgt) + args, timeout=timeout)
+        if ok:
+            ok_n += 1
+        else:
+            last_msg = msg
+    if ok_n == len(targets):
+        return True, f"Appliqué sur {ok_n} puces ({','.join(targets)})"
+    if ok_n > 0:
+        return False, f"Partiel ({ok_n}/{len(targets)}) : {last_msg}"
+    return False, last_msg or "Échec axdevice"
+
+
 def set_clock(device: Optional[str | int], mhz: int) -> Tuple[bool, str]:
     if int(mhz) not in VALID_CLOCKS_MHZ:
         return False, f"Fréquence invalide ({mhz} MHz) — valeurs autorisées : {VALID_CLOCKS_MHZ}"
-    return _run_axdevice_cmd(_device_flag(device) + ["--set-clock", str(int(mhz))])
+    return _run_axdevice_for_targets(device, ["--set-clock", str(int(mhz))])
 
 
 def set_mvm_limitation(device: Optional[str | int], pct: int) -> Tuple[bool, str]:
     pct_i = max(1, min(100, int(pct)))
-    return _run_axdevice_cmd(_device_flag(device) + ["--set-mvm-limitation", str(pct_i)])
+    return _run_axdevice_for_targets(device, ["--set-mvm-limitation", str(pct_i)])
 
 
 def set_sw_throttling(device: Optional[str | int], temp_c: int, hyst_c: int, mvm_pct: int) -> Tuple[bool, str]:
     t = max(40, min(200, int(temp_c)))
     h = max(1, min(50, int(hyst_c)))
     l = max(1, min(100, int(mvm_pct)))
-    return _run_axdevice_cmd(_device_flag(device) + [f"--set-sw-throttling={t}:{h}:{l}"])
+    return _run_axdevice_for_targets(device, [f"--set-sw-throttling={t}:{h}:{l}"])
 
 
 def set_power_limit(device: Optional[str | int], watts: float) -> Tuple[bool, str]:
     w = max(0.0, float(watts))
-    return _run_axdevice_cmd(_device_flag(device) + ["--set-power-limit", f"{w:g}"])
+    return _run_axdevice_for_targets(device, ["--set-power-limit", f"{w:g}"])
 
 
 def refresh_devices() -> Tuple[bool, str]:

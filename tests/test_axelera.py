@@ -522,6 +522,104 @@ Memory:
             self.assertAlmostEqual(telem["devices"][0]["power_w"], 22.77)
             self.assertEqual(telem["devices"][5]["board_type"], "130p")
 
+    def test_150p_physical_board_grouping_and_targeted_bench(self):
+        devs = [
+            {"index": i, "name": f"metis-0:{3+i}:0", "bdf": f"0000:0{3+i}:00.0", "model": "part of 150p", "mem_mb": 16384, "axdevice_ok": True, "pcie_gen": "3", "pcie_width": "4"}
+            for i in range(4)
+        ] + [
+            {"index": 4, "name": "metis-0:7:0", "bdf": "0000:07:00.0", "model": "110m", "mem_mb": 1024, "axdevice_ok": True},
+            {"index": 5, "name": "metis-0:a:0", "bdf": "0000:0a:00.0", "model": "pcie", "mem_mb": 4096, "axdevice_ok": True},
+        ]
+        telem = {
+            "devices": {
+                0: {"temp_c": 36.0, "power_w": 22.8, "clock_mhz": 800.0, "mvm_pct": 95.0, "kps": 300.0, "ddr_used_mb": 200.0, "mem_mb": 16384},
+                1: {"temp_c": 31.0, "clock_mhz": 800.0, "mvm_pct": 95.0, "kps": 300.0, "ddr_used_mb": 200.0, "mem_mb": 16384},
+                2: {"temp_c": 32.0, "clock_mhz": 800.0, "mvm_pct": 95.0, "kps": 300.0, "ddr_used_mb": 200.0, "mem_mb": 16384},
+                3: {"temp_c": 31.0, "clock_mhz": 800.0, "mvm_pct": 95.0, "kps": 300.0, "ddr_used_mb": 200.0, "mem_mb": 16384},
+                4: {"temp_c": 88.0, "clock_mhz": 50.0, "mvm_pct": 0.0, "kps": 0.0, "mem_mb": 1024},
+                5: {"board_type": "130p", "temp_c": 25.0, "mem_mb": 4096},
+            }
+        }
+        sw_map = {f"0000:0{3+i}:00.0": "0000:01:00.0" for i in range(4)}
+        with patch("core.axelera_aipu._pci_switch_parent", side_effect=lambda b: sw_map.get(b, "")):
+            boards = ax.group_physical_boards(devs, telem)
+        self.assertEqual(len(boards), 3)
+        b150 = boards[0]
+        self.assertTrue(b150["is_group"])
+        self.assertEqual(b150["id"], "0,1,2,3")
+        self.assertEqual(b150["mem_mb"], 65536)
+        self.assertIn("4 puces · 64 Go", b150["label"])
+        self.assertEqual(boards[1]["id"], "4")
+        self.assertEqual(boards[2]["model"], "130p")
+
+        agg = ax.aggregate_board_telemetry(b150, telem)
+        self.assertEqual(agg["temp_c"], 36.0)
+        self.assertEqual(agg["temp_detail"], "P0:36° · P1:31° · P2:32° · P3:31°")
+        self.assertAlmostEqual(agg["power_w"], 22.8)
+        self.assertEqual(agg["mem_mb"], 65536)
+        self.assertEqual(agg["ddr_used_mb"], 800.0)
+        self.assertEqual(agg["kps"], 1200.0)
+        self.assertIn("4× Gen3 x4", agg["pcie_summary"])
+
+        # Deux cartes 150p distinctes restent séparées via leur switch parent
+        two_150p = devs[:4] + [
+            {"index": 4 + i, "name": f"metis-0:{40+i}:0", "bdf": f"0000:4{i}:00.0", "model": "part of 150p", "mem_mb": 16384, "axdevice_ok": True}
+            for i in range(4)
+        ]
+        sw_map2 = {**sw_map, **{f"0000:4{i}:00.0": "0000:40:00.0" for i in range(4)}}
+        with patch("core.axelera_aipu._pci_switch_parent", side_effect=lambda b: sw_map2.get(b, "")):
+            boards2 = ax.group_physical_boards(two_150p)
+        self.assertEqual([b["id"] for b in boards2], ["0,1,2,3", "4,5,6,7"])
+
+        # Réglage axdevice appliqué puce par puce sur une 150p
+        seen_axdev = []
+        with patch("core.axelera_aipu.find_tool", return_value="/fake/axdevice"), \
+             patch("core.axelera_aipu._run", side_effect=lambda cmd, timeout=15.0: (seen_axdev.append(cmd), (0, "OK", ""))[1]):
+            ok, msg = ax.set_clock("0,1,2,3", 800)
+        self.assertTrue(ok)
+        self.assertEqual(len(seen_axdev), 4)
+        self.assertEqual([c[1] for c in seen_axdev], ["-d0", "-d1", "-d2", "-d3"])
+
+        # Benchmark ciblant uniquement la 150p (-d 0,1,2,3) : l'agrégat global ignore la carte #4 à 88°C
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            tf.write('{"dummy": true}')
+            mpath = tf.name
+        try:
+            with patch("core.bench_axelera.ax.find_tool", side_effect=lambda n: "/fake/axrunmodel" if n == "axrunmodel" else ""), \
+                 patch("core.bench_axelera.ax.discover_models", return_value=[]):
+                cmd, _, err = build_axelera_command("axrunmodel", mpath, time_s=10, aipu_cores=4, target_devices="0,1,2,3")
+                self.assertEqual(err, "")
+                self.assertIn("-d", cmd)
+                self.assertEqual(cmd[cmd.index("-d") + 1], "0,1,2,3")
+
+            class FakeSampler:
+                def __init__(self, **_kw):
+                    self.ready = ax.threading.Event()
+                    self.ready.set()
+                def start(self): pass
+                def stop(self): pass
+                def latest(self): return telem
+
+            class FakeProc:
+                returncode = 0
+                def __init__(self):
+                    import io
+                    self.stdout = io.StringIO("Device FPS: 1200\nSystem FPS: 980\n")
+                def poll(self): return 0
+
+            with patch("core.bench_axelera.ax.find_tool", side_effect=lambda n: "/fake/axrunmodel" if n == "axrunmodel" else ""), \
+                 patch("core.bench_axelera.ax.discover_models", return_value=[]), \
+                 patch("core.bench_axelera.ax.AxeleraSampler", FakeSampler), \
+                 patch("core.bench_axelera.subprocess.Popen", return_value=FakeProc()), \
+                 patch("core.bench_axelera.LOG_PRE_SECONDS", 0), \
+                 patch("core.bench_axelera.LOG_POST_SECONDS", 0):
+                res = bench_axelera_stress.__wrapped__(model_path=mpath, engine="axrunmodel", time_s=2, target_devices="0,1,2,3")
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(res.metrics["temp_max_c"], 36.0)
+            self.assertAlmostEqual(res.metrics["power_max_w"], 22.8)
+        finally:
+            os.unlink(mpath)
+
 
 if __name__ == "__main__":
     unittest.main()

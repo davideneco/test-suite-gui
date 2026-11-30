@@ -288,6 +288,7 @@ class AxeleraPage(Gtk.Box):
         self.worker: Optional[AxeleraWorker] = None
         self.result: Optional[BenchmarkResult] = None
         self._devices: List[Dict] = []
+        self._boards: List[Dict] = []
         self._models: List[Dict] = []
         self._medias: List[str] = []
         self._last_status: Dict = {}
@@ -763,6 +764,7 @@ class AxeleraPage(Gtk.Box):
 
     def _apply_discovery(self, st: dict, devs: list, models: list, medias: list, telem: dict) -> bool:
         self._devices = devs
+        self._boards = ax.group_physical_boards(devs, telem)
         self._models = models
         self._medias = medias
         self._last_status = st or {}
@@ -868,15 +870,23 @@ class AxeleraPage(Gtk.Box):
         else:
             self._warn_box.set_visible(False)
 
-        # Sélecteur de carte affichée
+        # Sélecteur de carte affichée (cartes physiques regroupées en premier, puis puces unitaires)
         prev_sel = self._card_combo.get_active_id()
         self._card_combo.remove_all()
-        if devs:
-            for d in devs:
-                idx = str(d["index"])
-                lbl = f"[{idx}] {d.get('model', 'Metis')} — {d.get('name', d.get('bdf', ''))}"
-                self._card_combo.append(idx, lbl)
-            if prev_sel and any(str(d["index"]) == prev_sel for d in devs):
+        valid_ids = set()
+        if self._boards:
+            for b in self._boards:
+                bid = f"board:{b['id']}"
+                self._card_combo.append(bid, b["label"])
+                valid_ids.add(bid)
+            if any(b.get("is_group") for b in self._boards):
+                for d in devs:
+                    idx = str(d["index"])
+                    mod = ax._resolved_board_model(d, telem)
+                    lbl = f"  ↳ [{idx}] Puce {mod} — {d.get('name', d.get('bdf', ''))}"
+                    self._card_combo.append(idx, lbl)
+                    valid_ids.add(idx)
+            if prev_sel and prev_sel in valid_ids:
                 self._card_combo.set_active_id(prev_sel)
             else:
                 self._card_combo.set_active(0)
@@ -884,24 +894,29 @@ class AxeleraPage(Gtk.Box):
             self._card_combo.append("0", "Aucune carte détectée")
             self._card_combo.set_active(0)
 
-        # Cases à cocher multi-cartes
+        # Cases à cocher multi-cartes (1 case par carte physique ; ex. 150p => -d 0,1,2,3)
+        prev_checked = {tid for tid, cb in self._target_checks if cb.get_active()}
         while True:
             c = self._targets_box.get_first_child()
             if not c:
                 break
             self._targets_box.remove(c)
         self._target_checks = []
-        if devs:
-            for d in devs:
-                idx = str(d["index"])
-                ok_dev = bool(d.get("axdevice_ok", True))
-                cb = Gtk.CheckButton(label=f"[{idx}] {d.get('model', 'Metis')} ({d.get('bdf') or d.get('name', '')})")
+        if self._boards:
+            for b in self._boards:
+                tid = b.get("active_id") or b["id"]
+                ok_dev = bool(b.get("axdevice_ok", True)) and bool(b.get("active_indices"))
+                cb = Gtk.CheckButton(label=b["short_label"])
+                if tid in prev_checked and ok_dev:
+                    cb.set_active(True)
                 if not ok_dev:
                     cb.set_sensitive(False)
                     cb.set_tooltip_text("Carte non initialisée par axdevice — impossible à cibler")
+                elif b.get("is_group"):
+                    cb.set_tooltip_text(f"Cible les {len(b['active_indices'])} puces de cette carte ({tid})")
                 self._targets_box.append(cb)
                 if ok_dev:
-                    self._target_checks.append((idx, cb))
+                    self._target_checks.append((tid, cb))
         else:
             self._targets_box.append(self._lbl("Aucune carte détectée (mode libre)", "bench-subtitle"))
 
@@ -948,15 +963,24 @@ class AxeleraPage(Gtk.Box):
         return True
 
     def _render_telemetry(self, telem: dict) -> None:
-        sel_id = self._card_combo.get_active_id()
-        try:
-            idx = int(sel_id) if sel_id is not None else 0
-        except ValueError:
-            idx = 0
-        dev_info = next((d for d in self._devices if d["index"] == idx), None)
-        td = (telem.get("devices") or {}).get(idx, {}) if isinstance(telem, dict) else {}
+        sel_id = self._card_combo.get_active_id() or ""
+        board = None
+        if sel_id.startswith("board:"):
+            bid = sel_id[6:]
+            board = next((b for b in self._boards if b.get("id") == bid), None)
 
-        if not dev_info and not td:
+        if board is not None:
+            dev_info = board["devices"][0] if len(board.get("devices") or []) == 1 else None
+            td = ax.aggregate_board_telemetry(board, telem)
+        else:
+            try:
+                idx = int(sel_id) if sel_id else 0
+            except ValueError:
+                idx = 0
+            dev_info = next((d for d in self._devices if d["index"] == idx), None)
+            td = (telem.get("devices") or {}).get(idx, {}) if isinstance(telem, dict) else {}
+
+        if not dev_info and not td and board is None:
             for k in self._tv:
                 self._tv[k].set_text("—")
             self._bar_temp.set_fraction(0.0)
@@ -970,14 +994,16 @@ class AxeleraPage(Gtk.Box):
         name = td.get("name") or (dev_info or {}).get("name") or ""
         self._tv["model"].set_text(f"{model}" + (f" ({name})" if name else ""))
 
-        drv = (dev_info or {}).get("driver") or "—"
-        drv_v = (dev_info or {}).get("driver_version") or ""
+        drv = td.get("driver") or (dev_info or {}).get("driver") or "—"
+        drv_v = td.get("driver_version") or (dev_info or {}).get("driver_version") or ""
         flver = td.get("flver") or (dev_info or {}).get("flver") or ""
         bcver = td.get("bcver") or (dev_info or {}).get("bcver") or ""
-        rt_fw = (dev_info or {}).get("runtime_fw") or ""
+        rt_fw = td.get("runtime_fw") or (dev_info or {}).get("runtime_fw") or ""
         fw_parts = [f"{drv}" + (f" {drv_v}" if drv_v else "")]
         if btype and btype != "N/A":
             fw_parts.append(btype)
+        if td.get("is_group"):
+            fw_parts.append(f"{len(td.get('indices') or [])} puces")
         if rt_fw:
             fw_parts.append(f"rt={rt_fw}")
         elif flver:
@@ -988,10 +1014,14 @@ class AxeleraPage(Gtk.Box):
 
         temp_c = td.get("temp_c")
         temp_cores = td.get("temp_cores")
+        temp_detail = td.get("temp_detail")
         if temp_c is not None:
-            t_txt = f"{temp_c:.1f} °C"
-            if temp_cores and len(temp_cores) > 1:
-                t_txt += "  [" + ", ".join(f"{x:.1f}" for x in temp_cores) + "]"
+            if temp_detail:
+                t_txt = f"{temp_c:.1f} °C max  [{temp_detail}]"
+            else:
+                t_txt = f"{temp_c:.1f} °C"
+                if temp_cores and len(temp_cores) > 1:
+                    t_txt += "  [" + ", ".join(f"{x:.1f}" for x in temp_cores) + "]"
             self._tv["temp"].set_text(t_txt)
             self._bar_temp.set_fraction(max(0.0, min(1.0, float(temp_c) / ax.TEMP_SHUTDOWN_C)))
             self._bar_temp.set_text(f"{temp_c:.1f} °C / {ax.TEMP_SHUTDOWN_C:.0f} °C")
@@ -1033,11 +1063,14 @@ class AxeleraPage(Gtk.Box):
             kb_parts.append(f"{bw:.1f} MB/s")
         self._tv["kps_bw"].set_text(" · ".join(kb_parts) if kb_parts else "—")
 
-        bdf = (dev_info or {}).get("bdf") or td.get("bdf") or "—"
-        pgen = (dev_info or {}).get("pcie_gen") or ""
-        pw = (dev_info or {}).get("pcie_width") or ""
-        link_txt = f"Gen{pgen} x{pw}" if pgen and pw else (f"x{pw}" if pw else "")
-        self._tv["pcie"].set_text(f"{bdf}" + (f" ({link_txt})" if link_txt else ""))
+        if td.get("pcie_summary"):
+            self._tv["pcie"].set_text(td["pcie_summary"])
+        else:
+            bdf = (dev_info or {}).get("bdf") or td.get("bdf") or "—"
+            pgen = (dev_info or {}).get("pcie_gen") or td.get("pcie_gen") or ""
+            pw = (dev_info or {}).get("pcie_width") or td.get("pcie_width") or ""
+            link_txt = f"Gen{pgen} x{pw}" if pgen and pw else (f"x{pw}" if pw else "")
+            self._tv["pcie"].set_text(f"{bdf}" + (f" ({link_txt})" if link_txt else ""))
         self._tv["source"].set_text(telem.get("source") or "—")
 
     # ── Sélections & actions ──────────────────────────────────────────────────
@@ -1319,6 +1352,9 @@ class AxeleraPage(Gtk.Box):
 
     def _active_device_idx(self) -> Optional[str]:
         aid = self._card_combo.get_active_id()
+        if aid and aid.startswith("board:"):
+            target = aid[6:].strip()
+            return target or None
         if aid and self._devices and any(str(d["index"]) == aid for d in self._devices):
             return aid
         return None

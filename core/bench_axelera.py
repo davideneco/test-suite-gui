@@ -265,6 +265,11 @@ def bench_axelera_stress(
     sampler.start()
     runtime_temp_lock = threading.Lock()
     runtime_temp_latest: Dict[str, Optional[float]] = {"temp": None}
+    target_idx_set = {
+        int(tok.strip())
+        for tok in re.split(r"[\s,]+", devs_arg)
+        if tok.strip().isdigit()
+    }
 
     def _poll_loop() -> None:
         own_keys = set()
@@ -291,27 +296,31 @@ def bench_axelera_stress(
                 if "throttle_thermal" in d:
                     pt[pfx + "throttle_thermal"] = d["throttle_thermal"]
 
-            # Agrégats principaux (carte 0 ou moyenne / max multi-cartes)
-            temps = [d["temp_c"] for d in devs.values() if d.get("temp_c") is not None]
+            # Agrégats principaux limités aux cartes ciblées (ex. les 4 puces de la 150p) si sélectionnées
+            agg_devs = {i: d for i, d in devs.items() if i in target_idx_set} if target_idx_set else devs
+            if not agg_devs:
+                agg_devs = devs
+
+            temps = [d["temp_c"] for d in agg_devs.values() if d.get("temp_c") is not None]
             if not temps:
                 with runtime_temp_lock:
                     if runtime_temp_latest["temp"] is not None:
                         temps = [runtime_temp_latest["temp"]]
             if temps:
                 pt["temp"] = max(temps)
-            powers = [d["power_w"] for d in devs.values() if d.get("power_w") is not None]
+            powers = [d["power_w"] for d in agg_devs.values() if d.get("power_w") is not None]
             if powers:
                 pt["power"] = round(sum(powers), 2)
-            clocks = [d["clock_mhz"] for d in devs.values() if d.get("clock_mhz") is not None]
+            clocks = [d["clock_mhz"] for d in agg_devs.values() if d.get("clock_mhz") is not None]
             if clocks:
                 pt["freq_graphics"] = round(sum(clocks) / len(clocks), 1)
-            mvms = [d["mvm_pct"] for d in devs.values() if d.get("mvm_pct") is not None]
+            mvms = [d["mvm_pct"] for d in agg_devs.values() if d.get("mvm_pct") is not None]
             if mvms:
                 pt["mvm_util"] = round(sum(mvms) / len(mvms), 1)
-            kpss = [d["kps"] for d in devs.values() if d.get("kps") is not None]
+            kpss = [d["kps"] for d in agg_devs.values() if d.get("kps") is not None]
             if kpss:
                 pt["kps"] = round(sum(kpss), 1)
-            bws = [d["pcie_bw_mbs"] for d in devs.values() if d.get("pcie_bw_mbs") is not None]
+            bws = [d["pcie_bw_mbs"] for d in agg_devs.values() if d.get("pcie_bw_mbs") is not None]
             if bws:
                 pt["pcie_bw"] = round(sum(bws), 1)
 
