@@ -854,7 +854,7 @@ class AxeleraPage(Gtk.Box):
 
         if issues:
             self._warn_lbl.set_markup(
-                f'<span foreground="#f9e2af">{GLib.markup_escape_text(" ".join(issues))}</span>'
+                f'<span foreground="#f9e2af">{GLib.markup_escape_text(chr(10).join(issues))}</span>'
             )
             if devs and (st.get("sdk_dir") or st.get("axsystemserver_installed")):
                 self._btn_copy_diag.set_label("📋 Copier commandes diag / activation pilote")

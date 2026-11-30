@@ -992,7 +992,7 @@ def parse_axcmd_telemetry(text: str) -> Dict:
         s = raw.strip()
         if not s:
             continue
-        tm = re.match(r"^\d+:\s*([^\s=]+)\s*=\s*(-?\d+(?:\.\d+)?)\s*$", s)
+        tm = re.match(r"^\d+:\s*([^\s=]+)\s*=\s*(-?\d+(?:\.\d+)?)\s*(?:°?\s*C)?\s*$", s, re.I)
         if tm:
             temp_names.append(tm.group(1))
             temps.append(float(tm.group(2)))
@@ -1078,26 +1078,36 @@ def poll_telemetry(timeout: float = 2.5, server_address: str = "127.0.0.1:5555")
             err = derr.splitlines()[0][:140]
 
     # 3. axcmd (repli natif SDK 1.9+ : horloges réelles aicore0..3 + température board controller)
+    # Note : axcmd n'exécute qu'une action par appel (if/else if C), il faut séparer --clock-all-actual et --board-temp.
     axcmd_bin = find_tool("axcmd")
     axcmd_used = False
     if axcmd_bin and ax_items:
-        for item in ax_items:
+        def _query_one_axcmd(item: Dict) -> Tuple[int, Dict]:
             idx = item["index"]
             dname = item.get("name") or ""
             if not dname:
-                continue
-            d = devices.setdefault(idx, {})
-            need_temp = ("temp_c" not in d) and bool(item.get("bcver")) and (dname not in _NO_BC_TEMP_DEVICES)
-            args = [axcmd_bin, "--device", dname, "--clock-all-actual"]
+                return idx, {}
+            combined_parts: List[str] = []
+            rc_clk, out_clk, _ = _run([axcmd_bin, "--device", dname, "--clock-all-actual"], timeout=min(timeout, 2.5))
+            if out_clk:
+                combined_parts.append(out_clk)
+            need_temp = ("temp_c" not in devices.get(idx, {})) and bool(item.get("bcver")) and (dname not in _NO_BC_TEMP_DEVICES)
             if need_temp:
-                args.append("--board-temp")
-            rc_c, out_c, err_c = _run(args, timeout=min(timeout, 2.5))
-            combined_c = "\n".join(x for x in (out_c, err_c) if x)
-            if need_temp and ("Failed to read sensor temperature" in combined_c or "timed out" in combined_c):
-                _NO_BC_TEMP_DEVICES.add(dname)
-            parsed_c = parse_axcmd_telemetry(out_c)
-            if parsed_c:
+                rc_t, out_t, err_t = _run([axcmd_bin, "--device", dname, "--board-temp"], timeout=min(timeout, 2.5))
+                raw_t = "\n".join(x for x in (out_t, err_t) if x)
+                if "Failed to read sensor temperature" in raw_t or "timed out" in raw_t:
+                    _NO_BC_TEMP_DEVICES.add(dname)
+                if out_t:
+                    combined_parts.append(out_t)
+            return idx, parse_axcmd_telemetry("\n".join(combined_parts))
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(ax_items))) as pool:
+            for idx, parsed_c in pool.map(_query_one_axcmd, ax_items):
+                if not parsed_c:
+                    continue
                 axcmd_used = True
+                d = devices.setdefault(idx, {})
                 if "clock_mhz" in parsed_c:
                     d["clock_mhz"] = parsed_c["clock_mhz"]
                 if "core_clocks" in parsed_c:

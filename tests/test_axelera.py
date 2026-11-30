@@ -329,12 +329,13 @@ class TestAxeleraFunctionalMock(unittest.TestCase):
             if exe == "axdevice":
                 return 0, axdev_out, ""
             if exe == "axcmd":
+                self.assertFalse("--clock-all-actual" in cmd and "--board-temp" in cmd)
                 if "metis-0:3:0" in cmd:
-                    # Ne doit pas demander --board-temp sans bcver
                     self.assertNotIn("--board-temp", cmd)
                     return 0, "aicore0: 50MHz\naicore1: 50MHz\n", ""
-                self.assertIn("--board-temp", cmd)
-                return 0, axcmd_out_110m, ""
+                if "--board-temp" in cmd:
+                    return 0, "0: temp_sensor0@48 = 31.44\n", ""
+                return 0, "sys_ctrl: 800MHz\naicore0: 50MHz\naicore1: 50MHz\naicore2: 50MHz\naicore3: 50MHz\nnoc: 800MHz\n", ""
             return 0, "", ""
 
         with patch("core.axelera_aipu.find_tool", side_effect=lambda n: f"/fake/{n}" if n in ("axmonitor", "axdevice", "axcmd") else ""), \
