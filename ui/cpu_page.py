@@ -7,163 +7,18 @@ cpu_page.py — Interface de configuration CPU (AMD/Intel) pour BenchSuite
 - Utilisation de Polkit/Sudo pour l'élévation de privilèges.
 """
 
-import os
-import json
 import threading
-import sys
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Gtk, GLib
 
+from core.cpu_tuning import (
+    apply_cpu_settings,
+    get_cpu_topology_details,
+    governor_locks_epp,
+)
 from core.system_info import get_cpu_info
-from ui.nvidia_page import run_elevated
-
-def get_cpu_topology_details() -> dict:
-    """Récupère l'état actuel de la configuration CPU depuis sysfs."""
-    details = {
-        "driver": "Inconnu",
-        "governors": ["performance", "powersave"],
-        "cur_governor": "powersave",
-        "epp_available": [],
-        "cur_epp": "",
-        "min_freq_mhz": 0,
-        "max_freq_mhz": 0,
-        "hardware_min_mhz": 0,
-        "hardware_max_mhz": 0,
-        "turbo_enabled": True,
-        "turbo_supported": False,
-        "turbo_path": ""
-    }
-    
-    cpu0_path = "/sys/devices/system/cpu/cpu0/cpufreq"
-    
-    if os.path.exists(cpu0_path):
-        try:
-            with open(os.path.join(cpu0_path, "scaling_driver")) as f:
-                details["driver"] = f.read().strip()
-                
-            with open(os.path.join(cpu0_path, "scaling_available_governors")) as f:
-                details["governors"] = f.read().strip().split()
-                
-            with open(os.path.join(cpu0_path, "scaling_governor")) as f:
-                details["cur_governor"] = f.read().strip()
-                
-            with open(os.path.join(cpu0_path, "cpuinfo_min_freq")) as f:
-                details["hardware_min_mhz"] = int(f.read().strip()) // 1000
-                
-            with open(os.path.join(cpu0_path, "cpuinfo_max_freq")) as f:
-                details["hardware_max_mhz"] = int(f.read().strip()) // 1000
-                
-            with open(os.path.join(cpu0_path, "scaling_min_freq")) as f:
-                details["min_freq_mhz"] = int(f.read().strip()) // 1000
-                
-            with open(os.path.join(cpu0_path, "scaling_max_freq")) as f:
-                details["max_freq_mhz"] = int(f.read().strip()) // 1000
-                
-            epp_avail_path = os.path.join(cpu0_path, "energy_performance_available_preferences")
-            if os.path.exists(epp_avail_path):
-                with open(epp_avail_path) as f:
-                    details["epp_available"] = f.read().strip().split()
-                with open(os.path.join(cpu0_path, "energy_performance_preference")) as f:
-                    details["cur_epp"] = f.read().strip()
-                    
-        except Exception:
-            pass
-
-    # Détection Turbo Boost
-    intel_turbo = "/sys/devices/system/cpu/intel_pstate/no_turbo"
-    amd_boost = "/sys/devices/system/cpu/cpufreq/boost"
-    
-    if os.path.exists(intel_turbo):
-        details["turbo_supported"] = True
-        details["turbo_path"] = intel_turbo
-        try:
-            with open(intel_turbo) as f:
-                details["turbo_enabled"] = f.read().strip() == "0"
-        except Exception:
-            pass
-    elif os.path.exists(amd_boost):
-        details["turbo_supported"] = True
-        details["turbo_path"] = amd_boost
-        try:
-            with open(amd_boost) as f:
-                details["turbo_enabled"] = f.read().strip() == "1"
-        except Exception:
-            pass
-
-    return details
-
-
-def apply_cpu_settings(governor: str, epp: str, min_freq_mhz: int, max_freq_mhz: int, 
-                       turbo_enabled: bool, turbo_path: str) -> tuple[bool, str]:
-    """Applique globalement les paramètres CPU via un script Python exécuté avec privilèges."""
-    
-    turbo_val = ""
-    if turbo_path:
-        if "intel_pstate" in turbo_path:
-            turbo_val = "0" if turbo_enabled else "1"
-        else:
-            turbo_val = "1" if turbo_enabled else "0"
-
-    py_script = f"""import os, glob, json
-
-results = {{}}
-success_count = 0
-error_msg = ""
-
-def write_to_all(pattern, value):
-    global success_count, error_msg
-    paths = glob.glob(pattern)
-    if not paths:
-        return
-    for p in paths:
-        try:
-            with open(p, "w") as f:
-                f.write(value)
-            success_count += 1
-        except Exception as e:
-            error_msg = str(e)
-
-# 1. Gouverneur
-write_to_all("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor", "{governor}")
-
-# 2. EPP (si applicable)
-if "{epp}":
-    write_to_all("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference", "{epp}")
-
-# 3. Frequences
-write_to_all("/sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq", str({max_freq_mhz} * 1000))
-write_to_all("/sys/devices/system/cpu/cpu*/cpufreq/scaling_min_freq", str({min_freq_mhz} * 1000))
-
-# 4. Turbo
-if "{turbo_path}" and "{turbo_val}":
-    try:
-        with open("{turbo_path}", "w") as f:
-            f.write("{turbo_val}")
-    except Exception as e:
-        error_msg = str(e)
-
-print(json.dumps({{"success": True, "writes": success_count, "error": error_msg}}))
-"""
-
-    try:
-        res = run_elevated([sys.executable, "-c", py_script], timeout=30)
-        if res.returncode == 0:
-            try:
-                data = json.loads(res.stdout.strip())
-                if data.get("error"):
-                    return False, f"Erreur partielle : {data.get('error')}"
-                return True, f"Configuration CPU appliquée avec succès !"
-            except Exception as ex:
-                return False, f"Erreur de décodage des résultats : {str(ex)}"
-        else:
-            err_msg = res.stderr.strip() or res.stdout.strip() or f"Code retour {res.returncode}"
-            if "polkit" in err_msg.lower() or "auth" in err_msg.lower() or "not authorized" in err_msg.lower():
-                return False, "Authentification refusée ou annulée."
-            return False, f"Erreur d'élévation de privilèges : {err_msg}"
-    except Exception as e:
-        return False, f"Échec de l'exécution : {str(e)}"
 
 
 class CpuPage(Gtk.Box):
@@ -178,7 +33,13 @@ class CpuPage(Gtk.Box):
         self.cpu_info = get_cpu_info()
         self.topology = get_cpu_topology_details()
         self.is_applying = False
-        
+        self._updating_ui = False
+        self._last_non_perf_epp = (
+            self.topology.get("cur_epp", "")
+            if self.topology.get("cur_epp", "") not in ("", "performance")
+            else ("balance_performance" if "balance_performance" in self.topology.get("epp_available", []) else "")
+        )
+
         self._build_ui()
         self._refresh_stats()
 
@@ -250,22 +111,34 @@ class CpuPage(Gtk.Box):
         self.gov_selector = Gtk.DropDown(model=gov_list)
         if self.topology["cur_governor"] in self.topology["governors"]:
             self.gov_selector.set_selected(self.topology["governors"].index(self.topology["cur_governor"]))
+        self.gov_selector.connect("notify::selected", self._on_governor_changed)
         grid_set.attach(self.gov_selector, 1, 0, 1, 1)
 
         row_idx = 1
-        
+
         # EPP (Energy Performance Preference) - si dispo
         self.epp_selector = None
+        self.epp_hint_lbl = None
         if self.topology["epp_available"]:
             epp_lbl = Gtk.Label(label="Profil d'énergie (EPP) :")
             epp_lbl.add_css_class("param-label"); epp_lbl.set_halign(Gtk.Align.END)
             grid_set.attach(epp_lbl, 0, row_idx, 1, 1)
-            
+
+            epp_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             epp_list = Gtk.StringList.new(self.topology["epp_available"])
             self.epp_selector = Gtk.DropDown(model=epp_list)
             if self.topology["cur_epp"] in self.topology["epp_available"]:
                 self.epp_selector.set_selected(self.topology["epp_available"].index(self.topology["cur_epp"]))
-            grid_set.attach(self.epp_selector, 1, row_idx, 1, 1)
+            self.epp_selector.connect("notify::selected", self._on_epp_changed)
+            epp_box.append(self.epp_selector)
+
+            self.epp_hint_lbl = Gtk.Label(label="")
+            self.epp_hint_lbl.add_css_class("bench-subtitle")
+            self.epp_hint_lbl.set_halign(Gtk.Align.START)
+            self.epp_hint_lbl.set_visible(False)
+            epp_box.append(self.epp_hint_lbl)
+
+            grid_set.attach(epp_box, 1, row_idx, 1, 1)
             row_idx += 1
 
         # Fréquences limit
@@ -311,6 +184,9 @@ class CpuPage(Gtk.Box):
         settings_panel.append(grid_set)
         self.main_content.append(settings_panel)
 
+        # Synchroniser l'état initial EPP selon le gouverneur courant
+        self._sync_epp_with_governor()
+
         # 4. Actions
         self.status_label = Gtk.Label(label="Prêt à appliquer.")
         self.status_label.set_halign(Gtk.Align.START)
@@ -338,6 +214,84 @@ class CpuPage(Gtk.Box):
         scroll.set_vexpand(True)
         
         self.append(scroll)
+
+    def _selected_governor(self) -> str:
+        item = self.gov_selector.get_selected_item() if hasattr(self, "gov_selector") else None
+        return item.get_string() if item else self.topology.get("cur_governor", "")
+
+    def _on_epp_changed(self, _dropdown, _pspec):
+        if self._updating_ui or not self.epp_selector:
+            return
+        if not governor_locks_epp(self._selected_governor()):
+            item = self.epp_selector.get_selected_item()
+            val = item.get_string() if item else ""
+            if val and val != "performance":
+                self._last_non_perf_epp = val
+
+    def _on_governor_changed(self, _dropdown, _pspec):
+        if self._updating_ui:
+            return
+        self._sync_epp_with_governor()
+
+    def _sync_epp_with_governor(self):
+        """Désactive et aligne EPP sur « performance » lorsque le gouverneur « performance » est choisi."""
+        if not self.epp_selector:
+            return
+        avail = self.topology.get("epp_available", [])
+        gov = self._selected_governor()
+        locked = governor_locks_epp(gov)
+        self._updating_ui = True
+        try:
+            if locked:
+                if "performance" in avail:
+                    self.epp_selector.set_selected(avail.index("performance"))
+                self.epp_selector.set_sensitive(False)
+                self.epp_selector.set_tooltip_text(
+                    "Le gouverneur « performance » impose automatiquement le profil EPP « performance »."
+                )
+                if self.epp_hint_lbl:
+                    self.epp_hint_lbl.set_text("(imposé à « performance » par le gouverneur)")
+                    self.epp_hint_lbl.set_visible(True)
+            else:
+                self.epp_selector.set_sensitive(True)
+                self.epp_selector.set_tooltip_text(
+                    "Profil d'énergie matériel (EPP) utilisé avec le gouverneur sélectionné."
+                )
+                if self._last_non_perf_epp and self._last_non_perf_epp in avail:
+                    cur_item = self.epp_selector.get_selected_item()
+                    if cur_item and cur_item.get_string() == "performance":
+                        self.epp_selector.set_selected(avail.index(self._last_non_perf_epp))
+                if self.epp_hint_lbl:
+                    self.epp_hint_lbl.set_visible(False)
+        finally:
+            self._updating_ui = False
+
+    def _sync_ui_from_topology(self):
+        """Met à jour les contrôles à partir de l'état réel relu dans sysfs."""
+        self._updating_ui = True
+        try:
+            govs = self.topology.get("governors", [])
+            cur_gov = self.topology.get("cur_governor", "")
+            if cur_gov in govs:
+                self.gov_selector.set_selected(govs.index(cur_gov))
+
+            if self.epp_selector:
+                avail = self.topology.get("epp_available", [])
+                cur_epp = self.topology.get("cur_epp", "")
+                if cur_epp in avail:
+                    self.epp_selector.set_selected(avail.index(cur_epp))
+                if cur_epp and cur_epp != "performance":
+                    self._last_non_perf_epp = cur_epp
+
+            if self.topology.get("min_freq_mhz"):
+                self.freq_min_spin.set_value(self.topology["min_freq_mhz"])
+            if self.topology.get("max_freq_mhz"):
+                self.freq_max_spin.set_value(self.topology["max_freq_mhz"])
+            if self.turbo_switch is not None and self.topology.get("turbo_supported"):
+                self.turbo_switch.set_active(bool(self.topology.get("turbo_enabled")))
+        finally:
+            self._updating_ui = False
+        self._sync_epp_with_governor()
 
     def _refresh_stats(self):
         # Peut-être mis à jour par un timer si on ajoute la fréquence live, 
@@ -371,8 +325,11 @@ class CpuPage(Gtk.Box):
         
         epp_val = ""
         if self.epp_selector:
-            epp_item = self.epp_selector.get_selected_item()
-            epp_val = epp_item.get_string() if epp_item else ""
+            if governor_locks_epp(gov_val):
+                epp_val = "performance" if "performance" in self.topology.get("epp_available", []) else ""
+            else:
+                epp_item = self.epp_selector.get_selected_item()
+                epp_val = epp_item.get_string() if epp_item else ""
             
         turbo_val = self.turbo_switch.get_active() if self.turbo_switch else False
 
@@ -381,11 +338,13 @@ class CpuPage(Gtk.Box):
             self.btn_apply.set_sensitive(True)
             self.apply_spinner.stop()
             self.apply_spinner.set_visible(False)
-            
+
+            # Toujours resynchroniser l'interface avec sysfs (utile aussi après erreur partielle)
+            self.topology = get_cpu_topology_details()
+            self._sync_ui_from_topology()
+
             if success:
                 self.status_label.set_markup(f'<span foreground="#a6e3a1"><b>{GLib.markup_escape_text(str(msg))}</b></span>')
-                # Rafraîchir l'interface
-                self.topology = get_cpu_topology_details()
             else:
                 self.status_label.set_markup(f'<span foreground="#f38ba8"><b>{GLib.markup_escape_text(str(msg))}</b></span>')
 
