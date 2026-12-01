@@ -438,7 +438,44 @@ def run_fio_from_params(
             result["metrics"]["rwmixread"] = rwmixread
     _nvme_bilan(result, _h0, path)
     if series and series.get("t"):
-        result["series"] = series
+        def _has_pos(vals) -> bool:
+            return isinstance(vals, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in vals)
+
+        def _short_dev(p: str) -> str:
+            p = (p or "").strip()
+            return os.path.basename(p) if p.startswith("/dev/") else (p or "disque")
+
+        clean_series = {"t": list(series.get("t", []))}
+        series_labels = {}
+        multi_disk = len(paths) > 1
+        if multi_disk:
+            for i_disk, p_dev in enumerate(paths):
+                lbl_dev = _short_dev(p_dev)
+                st = series.get(f"ssd{i_disk}_temp")
+                sp = series.get(f"ssd{i_disk}_power")
+                if _has_pos(st):
+                    clean_series[f"ssd{i_disk}_temp"] = st
+                    series_labels[f"ssd{i_disk}_temp"] = f"{lbl_dev} — Température"
+                if _has_pos(sp):
+                    clean_series[f"ssd{i_disk}_power"] = sp
+                    series_labels[f"ssd{i_disk}_power"] = f"{lbl_dev} — Puissance"
+            # Repli sur disk_temp / disk_power si aucune série individuelle n'est positive
+            if not any(k.endswith("_temp") for k in clean_series) and _has_pos(series.get("disk_temp")):
+                clean_series["disk_temp"] = series["disk_temp"]
+                series_labels["disk_temp"] = "Disques — Température max"
+            if not any(k.endswith("_power") for k in clean_series) and _has_pos(series.get("disk_power")):
+                clean_series["disk_power"] = series["disk_power"]
+                series_labels["disk_power"] = "Disques — Puissance totale"
+        else:
+            lbl_dev = _short_dev(paths[0] if paths else path)
+            if _has_pos(series.get("disk_temp")):
+                clean_series["disk_temp"] = series["disk_temp"]
+                series_labels["disk_temp"] = f"{lbl_dev} — Température"
+            if _has_pos(series.get("disk_power")):
+                clean_series["disk_power"] = series["disk_power"]
+                series_labels["disk_power"] = f"{lbl_dev} — Puissance"
+
+        result["series"] = clean_series
         temps = [v for v in series.get("disk_temp", []) if v > 0]
         pwrs = [v for v in series.get("disk_power", []) if v > 0]
         if temps:
@@ -447,26 +484,35 @@ def run_fio_from_params(
         if pwrs:
             result.setdefault("metrics", {})["disk_power_max_w"] = max(pwrs)
             result["metrics"]["disk_power_moy_w"] = round(sum(pwrs) / len(pwrs), 2)
-        result.setdefault("metrics", {})["series"] = series
-        result["metrics"]["series_t"] = series.get("t", [])
-        result["metrics"]["series_temp"] = series.get("disk_temp", [])
-        result["metrics"]["series_power"] = series.get("disk_power", [])
-        
-        # Inject individual series into jobs_details for multi-disk charts
+        if len(clean_series) > 1:
+            result.setdefault("metrics", {})["series"] = clean_series
+            if series_labels:
+                result["metrics"]["series_labels"] = series_labels
+
+        # Injecter la série individuelle propre dans chaque entrée jobs_details (pour les rapports par disque)
         if "jobs_details" in result["metrics"]:
             for i_disk, jm in enumerate(result["metrics"]["jobs_details"]):
-                if f"ssd{i_disk}_temp" in series:
-                    jm["series_t"] = series.get("t", [])
-                    jm["series_temp"] = series[f"ssd{i_disk}_temp"]
-                    jm["series_power"] = series[f"ssd{i_disk}_power"]
-                    temps_indiv = [v for v in jm["series_temp"] if v > 0]
-                    if temps_indiv:
-                        jm["disk_temp_max_c"] = max(temps_indiv)
-                        jm["disk_temp_moy_c"] = round(sum(temps_indiv) / len(temps_indiv), 1)
-                    pwrs_indiv = [v for v in jm["series_power"] if v > 0]
-                    if pwrs_indiv:
-                        jm["disk_power_max_w"] = max(pwrs_indiv)
-                        jm["disk_power_moy_w"] = round(sum(pwrs_indiv) / len(pwrs_indiv), 2)
+                p_dev = paths[i_disk] if i_disk < len(paths) else (jm.get("file") or path)
+                lbl_dev = _short_dev(p_dev)
+                st = series.get(f"ssd{i_disk}_temp")
+                sp = series.get(f"ssd{i_disk}_power")
+                j_ser = {"t": list(series.get("t", []))}
+                j_lbl = {}
+                if _has_pos(st):
+                    j_ser["disk_temp"] = st
+                    j_lbl["disk_temp"] = f"{lbl_dev} — Température"
+                    temps_indiv = [v for v in st if v > 0]
+                    jm["disk_temp_max_c"] = max(temps_indiv)
+                    jm["disk_temp_moy_c"] = round(sum(temps_indiv) / len(temps_indiv), 1)
+                if _has_pos(sp):
+                    j_ser["disk_power"] = sp
+                    j_lbl["disk_power"] = f"{lbl_dev} — Puissance"
+                    pwrs_indiv = [v for v in sp if v > 0]
+                    jm["disk_power_max_w"] = max(pwrs_indiv)
+                    jm["disk_power_moy_w"] = round(sum(pwrs_indiv) / len(pwrs_indiv), 2)
+                if len(j_ser) > 1:
+                    jm["series"] = j_ser
+                    jm["series_labels"] = j_lbl
 
     if not keep_job_details:
         _drop_single_job_details(result)
@@ -956,17 +1002,32 @@ def run_fio_suite(
             agg_metrics.pop(k, None)
 
     if cb: cb(98, "Traitement des résultats de la suite…")
-    
+    def _has_pos(vals) -> bool:
+        return isinstance(vals, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in vals)
+
+    def _short_dev(p: str) -> str:
+        p = (p or "").strip()
+        return os.path.basename(p) if p.startswith("/dev/") else (p or "disque")
+
+    suite_paths = [p.strip() for p in str(path or "").split(",") if p.strip()]
     comb_series = {"t": [], "disk_temp": [], "disk_power": []}
     cur_t_offset = 0.0
-    
+
     num_jobs = 0
     if suite_results:
         m0 = suite_results[0].get("result", {}).get("metrics", {})
         num_jobs = len(m0.get("jobs_details", []))
-        
-    jobs_agg = [{"name": f"job{i}", "lecture_MiB_s": 0, "ecriture_MiB_s": 0, "series_t": [], "series_temp": [], "series_power": []} for i in range(num_jobs)]
-    
+
+    jobs_agg = [
+        {
+            "name": f"job{i}",
+            "file": suite_paths[i] if i < len(suite_paths) else "",
+            "lecture_MiB_s": 0,
+            "ecriture_MiB_s": 0,
+        }
+        for i in range(num_jobs)
+    ]
+
     for sub in suite_results:
         sub_res = sub.get("result", {})
         sub_ser = sub_res.get("series") or sub_res.get("metrics", {}).get("series")
@@ -978,29 +1039,30 @@ def run_fio_suite(
                 comb_series["t"].append(round(cur_t_offset + val_t, 1))
                 comb_series["disk_temp"].append(s_temp[idx_t] if idx_t < len(s_temp) else 0)
                 comb_series["disk_power"].append(s_power[idx_t] if idx_t < len(s_power) else 0)
-                
+
             for i_disk in range(num_jobs):
-                if f"ssd{i_disk}_temp" in sub_ser:
+                if f"ssd{i_disk}_temp" in sub_ser or f"ssd{i_disk}_power" in sub_ser:
                     if f"ssd{i_disk}_temp" not in comb_series:
                         comb_series[f"ssd{i_disk}_temp"] = []
                         comb_series[f"ssd{i_disk}_power"] = []
-                    s_ind_t = sub_ser[f"ssd{i_disk}_temp"]
-                    s_ind_p = sub_ser[f"ssd{i_disk}_power"]
+                    s_ind_t = sub_ser.get(f"ssd{i_disk}_temp", [])
+                    s_ind_p = sub_ser.get(f"ssd{i_disk}_power", [])
                     for idx_t in range(len(st)):
                         comb_series[f"ssd{i_disk}_temp"].append(s_ind_t[idx_t] if idx_t < len(s_ind_t) else 0)
                         comb_series[f"ssd{i_disk}_power"].append(s_ind_p[idx_t] if idx_t < len(s_ind_p) else 0)
-                        
+
             if st:
                 cur_t_offset += max(st)
-                
+
         sub_jm = sub_res.get("metrics", {}).get("jobs_details", [])
         for i_disk, jm in enumerate(sub_jm):
             if i_disk < num_jobs:
+                if not jobs_agg[i_disk].get("file") and jm.get("file"):
+                    jobs_agg[i_disk]["file"] = jm["file"]
                 jobs_agg[i_disk]["lecture_MiB_s"] = max(jobs_agg[i_disk]["lecture_MiB_s"], jm.get("lecture_MiB_s", 0))
                 jobs_agg[i_disk]["ecriture_MiB_s"] = max(jobs_agg[i_disk]["ecriture_MiB_s"], jm.get("ecriture_MiB_s", 0))
-                
-                # Conserver la métrique détaillée de ce sous-test pour ce SSD — seulement s'il y a PLUSIEURS disques à comparer
-                # (avec un seul disque, ce sont exactement les mêmes chiffres que ceux de tête)
+
+                # Conserver la métrique détaillée de ce sous-test pour ce disque — seulement s'il y a PLUSIEURS disques à comparer
                 if num_jobs > 1:
                     test_name = sub.get("name", "Test")
                     if "lecture_MiB_s" in jm and jm["lecture_MiB_s"] > 0:
@@ -1013,25 +1075,55 @@ def run_fio_suite(
                         jobs_agg[i_disk][f"{_side_label(test_name, 'Écriture')} (IOPS)"] = jm["ecriture_IOPS"]
 
     if comb_series["t"]:
-        agg_metrics["series"] = comb_series
-        agg_metrics["series_t"] = comb_series["t"]
-        agg_metrics["series_temp"] = comb_series["disk_temp"]
-        agg_metrics["series_power"] = comb_series["disk_power"]
-        
-        for i_disk in range(num_jobs):
-            if f"ssd{i_disk}_temp" in comb_series:
-                jobs_agg[i_disk]["series_t"] = comb_series["t"]
-                jobs_agg[i_disk]["series_temp"] = comb_series[f"ssd{i_disk}_temp"]
-                jobs_agg[i_disk]["series_power"] = comb_series[f"ssd{i_disk}_power"]
-                temps_indiv = [v for v in jobs_agg[i_disk]["series_temp"] if v > 0]
-                if temps_indiv:
+        clean_comb = {"t": comb_series["t"]}
+        comb_labels = {}
+        if num_jobs > 1:
+            for i_disk in range(num_jobs):
+                p_dev = jobs_agg[i_disk].get("file") or (suite_paths[i_disk] if i_disk < len(suite_paths) else f"disque{i_disk}")
+                lbl_dev = _short_dev(p_dev)
+                st = comb_series.get(f"ssd{i_disk}_temp")
+                sp = comb_series.get(f"ssd{i_disk}_power")
+                j_ser = {"t": comb_series["t"]}
+                j_lbl = {}
+                if _has_pos(st):
+                    clean_comb[f"ssd{i_disk}_temp"] = st
+                    comb_labels[f"ssd{i_disk}_temp"] = f"{lbl_dev} — Température"
+                    j_ser["disk_temp"] = st
+                    j_lbl["disk_temp"] = f"{lbl_dev} — Température"
+                    temps_indiv = [v for v in st if v > 0]
                     jobs_agg[i_disk]["disk_temp_max_c"] = max(temps_indiv)
-                    jobs_agg[i_disk]["disk_temp_moy_c"] = round(sum(temps_indiv)/len(temps_indiv), 1)
-                pwrs_indiv = [v for v in jobs_agg[i_disk]["series_power"] if v > 0]
-                if pwrs_indiv:
+                    jobs_agg[i_disk]["disk_temp_moy_c"] = round(sum(temps_indiv) / len(temps_indiv), 1)
+                if _has_pos(sp):
+                    clean_comb[f"ssd{i_disk}_power"] = sp
+                    comb_labels[f"ssd{i_disk}_power"] = f"{lbl_dev} — Puissance"
+                    j_ser["disk_power"] = sp
+                    j_lbl["disk_power"] = f"{lbl_dev} — Puissance"
+                    pwrs_indiv = [v for v in sp if v > 0]
                     jobs_agg[i_disk]["disk_power_max_w"] = max(pwrs_indiv)
-                    jobs_agg[i_disk]["disk_power_moy_w"] = round(sum(pwrs_indiv)/len(pwrs_indiv), 2)
-                    
+                    jobs_agg[i_disk]["disk_power_moy_w"] = round(sum(pwrs_indiv) / len(pwrs_indiv), 2)
+                if len(j_ser) > 1:
+                    jobs_agg[i_disk]["series"] = j_ser
+                    jobs_agg[i_disk]["series_labels"] = j_lbl
+            if not any(k.endswith("_temp") for k in clean_comb) and _has_pos(comb_series.get("disk_temp")):
+                clean_comb["disk_temp"] = comb_series["disk_temp"]
+                comb_labels["disk_temp"] = "Disques — Température max"
+            if not any(k.endswith("_power") for k in clean_comb) and _has_pos(comb_series.get("disk_power")):
+                clean_comb["disk_power"] = comb_series["disk_power"]
+                comb_labels["disk_power"] = "Disques — Puissance totale"
+        else:
+            lbl_dev = _short_dev(suite_paths[0] if suite_paths else path)
+            if _has_pos(comb_series.get("disk_temp")):
+                clean_comb["disk_temp"] = comb_series["disk_temp"]
+                comb_labels["disk_temp"] = f"{lbl_dev} — Température"
+            if _has_pos(comb_series.get("disk_power")):
+                clean_comb["disk_power"] = comb_series["disk_power"]
+                comb_labels["disk_power"] = f"{lbl_dev} — Puissance"
+
+        if len(clean_comb) > 1:
+            agg_metrics["series"] = clean_comb
+            if comb_labels:
+                agg_metrics["series_labels"] = comb_labels
+
     if num_jobs > 1:                  # un seul disque : pas de « jobs_details » (doublon des chiffres de tête, copie des séries)
         agg_metrics["jobs_details"] = jobs_agg
 
@@ -1081,6 +1173,13 @@ def _disk_metrics(jm: dict, shared: dict, first: bool) -> dict:
     """Métriques propres à un disque (sans « job0 ») : la commande et les paramètres FIO sont recopiés sur chaque disque,
     tandis que les relevés machine (liens PCIe, inventaire, électronique, pannes) restent sur le premier disque uniquement."""
     out = {k: v for k, v in dict(jm).items() if k != "name"}
+    for k in ("series_temp", "series_power"):
+        vals = out.get(k)
+        if isinstance(vals, list) and not any(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in vals):
+            out.pop(k, None)
+    if "series" in out and isinstance(out["series"], dict):
+        for k in ("series_t", "series_temp", "series_power"):
+            out.pop(k, None)
     for k in _SHARED_META_KEYS:
         if k in shared and shared[k] not in ("", None) and k not in out:
             out[k] = shared[k]

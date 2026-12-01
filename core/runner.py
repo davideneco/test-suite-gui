@@ -192,6 +192,52 @@ def _fio_result(name: str, rd: dict, t0: float, path: str) -> BenchmarkResult:
     return br
 
 
+def _split_multidisk_fio(br: BenchmarkResult) -> List[BenchmarkResult]:
+    """Découpe un résultat FIO multi-disques en un BenchmarkResult par disque (débit, IOPS, latence et courbe
+    de température propres à chaque disque, aligné sur ui/fio_page.py)."""
+    if br.category != "Stockage" or br.status != "ok":
+        return [br]
+    m = br.metrics or {}
+    jobs_details = m.get("jobs_details")
+    parts_p = [p.strip() for p in str(m.get("path") or "").split(",") if p.strip()]
+    if not isinstance(jobs_details, list) or len(jobs_details) <= 1 or len(parts_p) <= 1:
+        return [br]
+    from core.fio_runner import _disk_metrics, _disk_score
+    mode = str(m.get("mode") or m.get("rw_mode") or "")
+    out: List[BenchmarkResult] = []
+    for i_disk, jm in enumerate(jobs_details):
+        if not isinstance(jm, dict):
+            continue
+        dev_path = str(jm.get("file") or "").strip()
+        if not dev_path or dev_path not in parts_p:
+            try:
+                j_idx = int(str(jm.get("name", "")).replace("job", ""))
+                dev_path = parts_p[j_idx] if 0 <= j_idx < len(parts_p) else parts_p[i_disk]
+            except Exception:
+                dev_path = parts_p[i_disk] if i_disk < len(parts_p) else (dev_path or f"disque{i_disk}")
+        indiv_m = _disk_metrics(jm, m, i_disk == 0)
+        indiv_m["path"] = dev_path
+        if m.get("profile_id"):
+            indiv_m["profile_id"] = m["profile_id"]
+        if m.get("hardware_fault_critical") and i_disk == 0:
+            indiv_m["hardware_fault_critical"] = m["hardware_fault_critical"]
+        score_indiv = _disk_score(jm, mode)
+        out.append(BenchmarkResult(
+            name=f"{br.name} ({dev_path})",
+            category=br.category,
+            score=round(score_indiv, 1),
+            unit=br.unit or "MiB/s",
+            duration_s=br.duration_s,
+            raw_output=br.raw_output if i_disk == 0 else "",
+            metrics=indiv_m,
+            status=br.status,
+            timestamp=br.timestamp,
+            notes=br.notes,
+            command=str(indiv_m.get("command", "") or br.command or ""),
+        ))
+    return out or [br]
+
+
 def run_step(step: Dict, cb: Optional[Callable] = None, series_cb: Optional[Callable] = None,
              kill_event: Optional[threading.Event] = None, defaults: Optional[Dict] = None) -> BenchmarkResult:
     """Exécute une étape et retourne son BenchmarkResult (n'est jamais levée : erreurs → status error).
@@ -338,7 +384,7 @@ def run_parallel(step: Dict, cb: Optional[Callable] = None, series_cb: Optional[
     for t in threads:
         t.join()
     observations = obs.stop()
-    done = [r for r in results if r is not None]
+    done = [item for r in results if r is not None for item in _split_multidisk_fio(r)]
     # Relevé électronique + inventaire du groupe : attachés UNE fois (au premier test réellement exécuté), pas N fois
     holder = next((r for r in done if r.status != "skipped"), done[0] if done else None)
     if holder is not None:
@@ -570,19 +616,22 @@ class CampaignRunner:
                                       "started": datetime.now().isoformat()})
             if self.on_step_start:
                 self.on_step_start(i, n, label, step)
-            res = run_step(step, cb=self.on_progress, series_cb=self._series_hook,
-                           kill_event=self.kill_event, defaults=self.defaults)
-            self.results.append(res)
-            self.done_idx.append(i)
+            res_raw = run_step(step, cb=self.on_progress, series_cb=self._series_hook,
+                               kill_event=self.kill_event, defaults=self.defaults)
+            step_results = _split_multidisk_fio(res_raw)
+            for res in step_results:
+                self.results.append(res)
+                self.done_idx.append(i)
             try:
                 if os.path.exists(self.partial_path):
                     os.remove(self.partial_path)
             except Exception:
                 pass
             self._save_state()
-            if self.on_step_done:
-                self.on_step_done(i, n, res)
-            fault = bool(res.metrics.get("hardware_fault_critical"))
+            for res in step_results:
+                if self.on_step_done:
+                    self.on_step_done(i, n, res)
+            fault = any(bool((r.metrics or {}).get("hardware_fault_critical")) for r in step_results)
             if self._user_stop:
                 self.status = "aborted"
                 break

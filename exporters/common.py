@@ -578,11 +578,19 @@ def unique_result_names(results: List[BenchmarkResult]) -> List[BenchmarkResult]
         def req(r):
             m = r.metrics or {}
             return m.get("time_s") or m.get("duration_s") or m.get("runtime_s")
+        paths = [str((results[i].metrics or {}).get("path") or "").strip() for i in ix]
+        by_path = all(paths) and len(set(paths)) == len(ix)
         durs = [req(results[i]) for i in ix]
-        by_dur = all(d for d in durs) and len({str(d) for d in durs}) == len(ix)
+        by_dur = (not by_path) and all(d for d in durs) and len({str(d) for d in durs}) == len(ix)
         order = sorted(ix, key=lambda i: results[i].timestamp or "")
         for rank, i in enumerate(order, 1):
-            suffix = f" ({_dur_label(req(results[i]))})" if by_dur else f" #{rank}"
+            if by_path:
+                p_lbl = str((results[i].metrics or {}).get("path") or "").strip()
+                suffix = f" ({p_lbl})"
+            elif by_dur:
+                suffix = f" ({_dur_label(req(results[i]))})"
+            else:
+                suffix = f" #{rank}"
             try:
                 out[i] = dataclasses.replace(results[i], name=f"{name}{suffix}")
             except Exception:
@@ -726,27 +734,47 @@ def _metric_rows(metrics: dict, max_rows: int = 26):
 def _series_for_result(r: BenchmarkResult):
     m = r.metrics or {}
     s_dict = m.get("series") if isinstance(m.get("series"), dict) else (getattr(r, "series", None) if isinstance(getattr(r, "series", None), dict) else {})
+    s_labels = m.get("series_labels") if isinstance(m.get("series_labels"), dict) else {}
     t = m.get("series_t") or m.get("t") or s_dict.get("t") or []
     if not isinstance(t, list) or len(t) < 2:
         return None
-    candidates = [
-        ("series_temp", "Température °C"), ("series_power", "Puissance W"),
-        ("disk_temp", "Température Disque °C"), ("disk_power", "Puissance Disque W"),
-        ("series_disk_temp", "Température Disque °C"), ("series_disk_power", "Puissance Disque W"),
-        ("series_freq_graphics", "Fréquence GPU MHz"), ("series_freq_memory", "Fréquence mémoire MHz"),
-        ("ram_used_gb", "RAM utilisée Go"), ("ram_pct", "RAM %"),
-        ("ram_write_mibs", "Écriture Mo/s"), ("ram_read_mibs", "Lecture Mo/s"),
-        ("ram_errors", "Erreurs RAM"), ("ram_temp", "Température RAM °C"), ("ram_power", "Puissance RAM W"),
-    ]
+
+    def _has_pos(vals) -> bool:
+        return isinstance(vals, list) and len(vals) >= 2 and any(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in vals)
+
     found = []
-    for k, label in candidates:
+    seen_slots = set()
+    # Séries individuelles par disque si présentes (ex. ssd0_temp, ssd1_temp)
+    for sk, sv in s_dict.items():
+        if re.match(r"^ssd\d+_(temp|power)$", str(sk)) and _has_pos(sv):
+            lbl = s_labels.get(sk) or ("Température Disque °C" if sk.endswith("_temp") else "Puissance Disque W")
+            found.append((sk, lbl, sv))
+            seen_slots.add("temp" if sk.endswith("_temp") else "power")
+
+    candidates = [
+        ("disk_temp", s_labels.get("disk_temp") or "Température Disque °C", "temp"),
+        ("disk_power", s_labels.get("disk_power") or "Puissance Disque W", "power"),
+        ("series_temp", "Température °C", "temp"),
+        ("series_power", "Puissance W", "power"),
+        ("series_freq_graphics", "Fréquence GPU MHz", "freq_g"),
+        ("series_freq_memory", "Fréquence mémoire MHz", "freq_m"),
+        ("ram_used_gb", "RAM utilisée Go", "ram_used"), ("ram_pct", "RAM %", "ram_pct"),
+        ("ram_write_mibs", "Écriture Mo/s", "ram_w"), ("ram_read_mibs", "Lecture Mo/s", "ram_r"),
+        ("ram_errors", "Erreurs RAM", "ram_err"), ("ram_temp", "Température RAM °C", "ram_temp"), ("ram_power", "Puissance RAM W", "ram_power"),
+    ]
+    for k, label, slot in candidates:
+        if slot in seen_slots:
+            continue
         v = m.get(k) or s_dict.get(k.replace("series_", "")) or s_dict.get(k)
-        if v is None and ("disk_temp" in k or k == "series_temp"):
+        if v is None and slot == "temp":
             v = s_dict.get("temp") or s_dict.get("disk_temp") or s_dict.get("ssd_temp")
-        if v is None and ("disk_power" in k or k == "series_power"):
+        if v is None and slot == "power":
             v = s_dict.get("power") or s_dict.get("disk_power") or s_dict.get("ssd_power")
         if isinstance(v, list) and len(v) >= 2:
+            if slot in ("temp", "power", "ram_temp", "ram_power") and not _has_pos(v):
+                continue
             found.append((k, label, v))
+            seen_slots.add(slot)
     # GPU multi: gpu0_temp, gpu1_power, etc.
     for k, v in m.items():
         if isinstance(v, list) and len(v) >= 2 and k.startswith("gpu"):

@@ -489,6 +489,28 @@ def read_ssd_sensors(target_path: str = "/tmp") -> tuple[float, float, list]:
         
     return max_temp_c, total_power_w, per_ssd
 
+_SMARTCTL_TEMP_CACHE: dict = {}
+_SMARTCTL_TEMP_TTL_S = 5.0
+
+
+def _strip_partition_name(dev_name: str) -> tuple[str, str]:
+    """Retourne `(block_name, ctrl_name)` pour un périphérique bloc.
+
+    Exemples : `nvme0n1p1` → `('nvme0n1', 'nvme0')`, `nvme0n1` → `('nvme0n1', 'nvme0')`,
+    `sda1` → `('sda', 'sda')`, `sda` → `('sda', 'sda')`.
+    """
+    dev = (dev_name or "").strip()
+    m_nvme = re.match(r"^(nvme\d+)(n\d+)?(?:p\d+)?$", dev)
+    if m_nvme:
+        ctrl = m_nvme.group(1)
+        blk = ctrl + (m_nvme.group(2) or "")
+        return blk, ctrl
+    m_sd = re.match(r"^([a-z]+)\d+$", dev)
+    if m_sd and dev.startswith(("sd", "hd", "vd", "xvd")):
+        return m_sd.group(1), m_sd.group(1)
+    return dev, dev
+
+
 def _read_single_ssd_sensors(target_path: str) -> tuple[float, float]:
     temp_c = 0.0
     power_w = 0.0
@@ -510,30 +532,47 @@ def _read_single_ssd_sensors(target_path: str) -> tuple[float, float]:
             except Exception:
                 pass
 
-        # Simplifier nvme0n1p1 -> nvme0
-        ctrl_name = dev_name
-        if "nvme" in ctrl_name:
-            m = re.match(r"(nvme\d+)", ctrl_name)
-            if m:
-                ctrl_name = m.group(1)
+        block_name, ctrl_name = _strip_partition_name(dev_name)
+        is_nvme = ctrl_name.startswith("nvme")
 
-        # Chercher dans /sys/class/hwmon/
+        # 1. Recherche stricte du hwmon appartenant UNIQUEMENT à ce disque (NVMe ou drivetemp SATA/SAS)
         hwmon_dirs = []
-        if ctrl_name and os.path.exists(f"/sys/class/block/{ctrl_name}/device/hwmon"):
-            for h in os.listdir(f"/sys/class/block/{ctrl_name}/device/hwmon"):
-                hwmon_dirs.append(os.path.join(f"/sys/class/block/{ctrl_name}/device/hwmon", h))
+        seen_hw = set()
 
-        if os.path.exists("/sys/class/hwmon"):
+        def _add_hw(p: str) -> None:
+            rp = os.path.realpath(p) if os.path.exists(p) else p
+            if rp not in seen_hw and os.path.isdir(p):
+                seen_hw.add(rp)
+                hwmon_dirs.append(p)
+
+        for cand_base in (
+            f"/sys/class/block/{block_name}/device/hwmon" if block_name else "",
+            f"/sys/class/nvme/{ctrl_name}/hwmon" if is_nvme else "",
+            f"/sys/class/nvme/{ctrl_name}/device/hwmon" if is_nvme else "",
+        ):
+            if cand_base and os.path.isdir(cand_base):
+                for h in sorted(os.listdir(cand_base)):
+                    if h.startswith("hwmon"):
+                        _add_hw(os.path.join(cand_base, h))
+
+        # Vérifier aussi /sys/class/hwmon/ en comparant le chemin sysfs réel du périphérique
+        blk_dev_real = ""
+        if block_name and os.path.exists(f"/sys/class/block/{block_name}/device"):
+            blk_dev_real = os.path.realpath(f"/sys/class/block/{block_name}/device")
+
+        if os.path.isdir("/sys/class/hwmon"):
             for h in sorted(os.listdir("/sys/class/hwmon")):
                 h_path = os.path.join("/sys/class/hwmon", h)
                 name_val = _get_sysfs_val(os.path.join(h_path, "name"))
-                # Si dev_name spécifique trouvé
                 dev_link = os.path.join(h_path, "device")
                 realpath = os.path.realpath(dev_link) if os.path.exists(dev_link) else ""
-                if (ctrl_name and ctrl_name in realpath) or (ctrl_name and ctrl_name == name_val):
-                    hwmon_dirs.insert(0, h_path)
-                elif name_val == "nvme":
-                    hwmon_dirs.append(h_path)
+                if blk_dev_real and realpath and (realpath == blk_dev_real or realpath.startswith(blk_dev_real + "/")):
+                    _add_hw(h_path)
+                elif is_nvme and realpath and re.search(rf"/{re.escape(ctrl_name)}(/|$)", realpath):
+                    _add_hw(h_path)
+                elif not block_name and name_val == "nvme":
+                    # Repli générique uniquement si aucun périphérique précis n'a pu être identifié
+                    _add_hw(h_path)
 
         for h_path in hwmon_dirs:
             if temp_c <= 0.0:
@@ -559,22 +598,25 @@ def _read_single_ssd_sensors(target_path: str) -> tuple[float, float]:
 
             if temp_c > 0.0 or power_w > 0.0:
                 break
-                
-        # Fallback pour HDD ou disques sans hwmon via smartctl
-        if temp_c <= 0.0 and dev_name:
-            try:
-                from core.privileged import run_if_elevated
-                r = run_if_elevated(["smartctl", "-A", "-n", "standby", f"/dev/{dev_name}"], timeout=2)
-                if r and r.stdout:
-                    for line in r.stdout.splitlines():
-                        m = re.search(r"(?:Temperature_Celsius|Airflow_Temperature_Cel|Current Drive Temperature:|Temperature:)\s*(?:0x[0-9a-fA-F]+)?\s*[\d-]*\s*[\d-]*\s*[\d-]*\s*[\d-]*\s*[\d-]*\s*[\d-]*\s*([\d.]+)", line, re.I)
-                        if not m:
-                            m = re.search(r"^Temperature:\s*([\d.]+)", line, re.I)
-                        if m:
-                            temp_c = float(m.group(1))
-                            break
-            except Exception:
-                pass
+
+        # 2. Fallback pour HDD ou disques sans hwmon (ex. module drivetemp absent) via smartctl (cache 5 s)
+        if temp_c <= 0.0 and block_name:
+            import time as _time
+            now = _time.monotonic()
+            cached = _SMARTCTL_TEMP_CACHE.get(block_name)
+            if cached and (now - cached[0]) < _SMARTCTL_TEMP_TTL_S:
+                temp_c = cached[1]
+            else:
+                try:
+                    from core.privileged import run_if_elevated
+                    r = run_if_elevated(["smartctl", "-A", "-n", "standby", f"/dev/{block_name}"], timeout=2)
+                    if r and r.stdout:
+                        parsed = _parse_smartctl_smart(r.stdout)
+                        if parsed.get("temperature_c") is not None and float(parsed["temperature_c"]) > 0:
+                            temp_c = round(float(parsed["temperature_c"]), 1)
+                except Exception:
+                    pass
+                _SMARTCTL_TEMP_CACHE[block_name] = (now, temp_c)
 
     except Exception:
         pass
