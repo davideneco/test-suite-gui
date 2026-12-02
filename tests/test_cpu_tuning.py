@@ -52,9 +52,9 @@ def _create_fake_sysfs(
 
 def _run_script_with_kernel_rules(cmd_args, timeout=30):
     """Exécute le script d'application dans un sous-processus avec les contraintes noyau cpufreq simulées."""
-    assert cmd_args[1] == "-c"
-    script_src = cmd_args[2]
-    payload_arg = cmd_args[3]
+    assert cmd_args[1] == "-I" and cmd_args[2] == "-c"
+    script_src = cmd_args[3]
+    payload_arg = cmd_args[4]
 
     harness = """
 import builtins, errno, os, sys
@@ -266,6 +266,46 @@ class TestCpuTuning(unittest.TestCase):
             self.assertFalse(ok_err)
             self.assertIn("Profil EPP (power)", err_msg)
             self.assertIn("Device or resource busy", err_msg)
+
+    def test_turbo_path_whitelist_and_available_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _create_fake_sysfs(tmp, n_cpus=2, governor="powersave", epp="balance_performance")
+            evil_file = os.path.join(tmp, "arbitrary_root_file")
+            with open(evil_file, "w", encoding="utf-8") as fh:
+                fh.write("original")
+
+            # Chemin turbo arbitraire refusé avant même run_elevated
+            with patch("core.cpu_tuning.run_elevated") as m_run:
+                ok_bad, msg_bad = apply_cpu_settings(
+                    "powersave", "balance_performance", 600, 5752, True, evil_file, sysfs_root=tmp
+                )
+            self.assertFalse(ok_bad)
+            self.assertIn("non autorisé", msg_bad)
+            m_run.assert_not_called()
+            with open(evil_file, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "original")
+
+            # Chemin turbo légitime (cpufreq/boost) accepté et mis à jour
+            os.makedirs(os.path.join(tmp, "cpufreq"), exist_ok=True)
+            boost_file = os.path.join(tmp, "cpufreq", "boost")
+            with open(boost_file, "w", encoding="utf-8") as fh:
+                fh.write("0")
+            with patch("core.cpu_tuning.run_elevated", side_effect=_run_script_with_kernel_rules):
+                ok_boost, msg_boost = apply_cpu_settings(
+                    "powersave", "balance_performance", 600, 5752, True, boost_file, sysfs_root=tmp
+                )
+            self.assertTrue(ok_boost, msg_boost)
+            with open(boost_file, encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), "1")
+
+            # Gouverneur / EPP hors listes available refusés proprement
+            with patch("core.cpu_tuning.run_elevated", side_effect=_run_script_with_kernel_rules):
+                ok_gov, msg_gov = apply_cpu_settings(
+                    "gouverneur_inexistant", "epp_inexistant", 600, 5752, True, "", sysfs_root=tmp
+                )
+            self.assertFalse(ok_gov)
+            self.assertIn("scaling_available_governors", msg_gov)
+            self.assertIn("energy_performance_available_preferences", msg_gov)
 
 
 if __name__ == "__main__":

@@ -203,6 +203,10 @@ if governor:
     for d in cpufreq_dirs:
         p = os.path.join(d, "scaling_governor")
         if os.path.exists(p):
+            avail = read_str(os.path.join(d, "scaling_available_governors"))
+            if avail is not None and governor not in avail.split():
+                record_error(f"Gouverneur ({governor})", "non disponible dans scaling_available_governors")
+                continue
             write_if_changed(p, governor, f"Gouverneur ({governor})")
 
 # 2. Profil d'énergie EPP (uniquement hors gouverneur performance, qui force EPP=performance et renvoie EBUSY sinon)
@@ -214,6 +218,10 @@ if epp:
         for d in cpufreq_dirs:
             p = os.path.join(d, "energy_performance_preference")
             if os.path.exists(p):
+                avail_epp = read_str(os.path.join(d, "energy_performance_available_preferences"))
+                if avail_epp is not None and epp not in avail_epp.split():
+                    record_error(f"Profil EPP ({epp})", "non disponible dans energy_performance_available_preferences")
+                    continue
                 write_if_changed(p, epp, f"Profil EPP ({epp})")
 
 # 3. Bornes de fréquence (respecter min <= max pendant la transition pour éviter EINVAL)
@@ -241,9 +249,19 @@ if min_freq_mhz > 0 and max_freq_mhz > 0:
             write_if_changed(p_min, str(t_min), "Fréquence minimale")
             write_if_changed(p_max, str(t_max), "Fréquence maximale")
 
-# 4. Turbo Boost
-if turbo_path and turbo_val and os.path.exists(turbo_path):
-    write_if_changed(turbo_path, turbo_val, "Turbo Boost")
+# 4. Turbo Boost — liste blanche stricte (jamais d'écriture arbitraire hors intel_pstate/no_turbo ou cpufreq/boost)
+if turbo_path:
+    allowed_turbo = {
+        os.path.realpath(os.path.join(sysfs_root, "intel_pstate", "no_turbo")),
+        os.path.realpath(os.path.join(sysfs_root, "cpufreq", "boost")),
+    }
+    real_turbo = os.path.realpath(turbo_path)
+    if real_turbo not in allowed_turbo:
+        record_error("Turbo Boost", f"chemin non autorisé : {turbo_path}")
+    elif turbo_val not in ("0", "1"):
+        record_error("Turbo Boost", f"valeur non autorisée : {turbo_val}")
+    elif os.path.exists(real_turbo):
+        write_if_changed(real_turbo, turbo_val, "Turbo Boost")
 
 print(json.dumps({
     "success": len(errors) == 0,
@@ -252,6 +270,14 @@ print(json.dumps({
     "epp_forced_by_governor": epp_forced_by_governor,
 }))
 """
+
+
+def _allowed_turbo_paths(sysfs_root: str = SYSFS_CPU_ROOT) -> set:
+    """Retourne les deux seuls chemins sysfs autorisés pour le réglage Turbo Boost."""
+    return {
+        os.path.realpath(os.path.join(sysfs_root, "intel_pstate", "no_turbo")),
+        os.path.realpath(os.path.join(sysfs_root, "cpufreq", "boost")),
+    }
 
 
 def apply_cpu_settings(
@@ -266,10 +292,14 @@ def apply_cpu_settings(
     """Applique globalement les paramètres CPU via un script Python exécuté avec privilèges."""
     turbo_val = ""
     if turbo_path:
-        if "intel_pstate" in turbo_path:
+        real_turbo = os.path.realpath(turbo_path)
+        if real_turbo not in _allowed_turbo_paths(sysfs_root):
+            return False, f"Chemin Turbo Boost non autorisé : {turbo_path}"
+        if real_turbo == os.path.realpath(os.path.join(sysfs_root, "intel_pstate", "no_turbo")):
             turbo_val = "0" if turbo_enabled else "1"
         else:
             turbo_val = "1" if turbo_enabled else "0"
+        turbo_path = real_turbo
 
     payload = {
         "sysfs_root": sysfs_root,
@@ -282,7 +312,7 @@ def apply_cpu_settings(
     }
 
     try:
-        res = run_elevated([sys.executable, "-c", _APPLY_CPU_SCRIPT, json.dumps(payload)], timeout=30)
+        res = run_elevated([sys.executable, "-I", "-c", _APPLY_CPU_SCRIPT, json.dumps(payload)], timeout=30)
         if res.returncode == 0:
             try:
                 data = json.loads(res.stdout.strip())
@@ -299,7 +329,7 @@ def apply_cpu_settings(
                 return False, f"Erreur de décodage des résultats : {str(ex)}"
         else:
             err_msg = res.stderr.strip() or res.stdout.strip() or f"Code retour {res.returncode}"
-            if "polkit" in err_msg.lower() or "auth" in err_msg.lower() or "not authorized" in err_msg.lower():
+            if res.returncode == 126 or "polkit" in err_msg.lower() or "not authorized" in err_msg.lower():
                 return False, "Authentification refusée ou annulée."
             return False, f"Erreur d'élévation de privilèges : {err_msg}"
     except Exception as e:

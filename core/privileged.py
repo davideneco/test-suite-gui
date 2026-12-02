@@ -25,7 +25,9 @@ from typing import Optional
 
 
 _HELPER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "priv_helper.py")
-_HELPER_LOCK = threading.Lock()
+_HELPER_LOCK = threading.Lock()   # verrou court : lecture/écriture de la référence _HELPER uniquement (ne jamais bloquer l'UI)
+_LAUNCH_LOCK = threading.Lock()   # sérialise le démarrage interactif (Polkit / sudo -v) sans bloquer _active_helper()
+_SUDO_LOCK = threading.Lock()
 _HELPER: Optional["_PrivHelperClient"] = None
 _SUDO_CACHE = {"ok": False, "ts": 0.0}
 
@@ -45,14 +47,16 @@ def has_sudo_nopasswd(cache_ttl_s: float = 2.0) -> bool:
     if not shutil.which("sudo"):
         return False
     now = time.monotonic()
-    if _SUDO_CACHE["ok"] and (now - _SUDO_CACHE["ts"]) < cache_ttl_s:
-        return True
+    with _SUDO_LOCK:
+        if _SUDO_CACHE["ok"] and (now - _SUDO_CACHE["ts"]) < cache_ttl_s:
+            return True
     try:
         ok = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=5).returncode == 0
     except Exception:
         ok = False
-    _SUDO_CACHE["ok"] = ok
-    _SUDO_CACHE["ts"] = now
+    with _SUDO_LOCK:
+        _SUDO_CACHE["ok"] = ok
+        _SUDO_CACHE["ts"] = now
     return ok
 
 
@@ -176,10 +180,11 @@ class _PrivHelperClient:
 
         if kind != "ready":
             err_txt = ""
+            rc_exit = None
             try:
-                proc.wait(timeout=3)
+                rc_exit = proc.wait(timeout=3)
             except Exception:
-                pass
+                rc_exit = proc.poll()
             try:
                 err_txt = proc.stderr.read().strip()
             except Exception:
@@ -190,10 +195,14 @@ class _PrivHelperClient:
                         fh.close()
                     except Exception:
                         pass
-            if not err_txt:
-                err_txt = "Authentification Polkit / sudo annulée ou refusée."
-            elif "polkit" not in err_txt.lower() and "auth" not in err_txt.lower():
-                err_txt = f"Authentification Polkit / sudo refusée ({err_txt})."
+            if rc_exit == 126:
+                err_txt = f"Authentification Polkit / sudo annulée ou refusée ({err_txt})." if err_txt else "Authentification Polkit / sudo annulée ou refusée."
+            elif rc_exit == 127:
+                err_txt = f"Outil d'élévation ou interpréteur introuvable ({err_txt})." if err_txt else "Outil d'élévation ou interpréteur introuvable."
+            elif not err_txt:
+                err_txt = f"Échec du démarrage de l'assistant privilégié (code {rc_exit})." if rc_exit is not None else "Authentification Polkit / sudo annulée ou refusée."
+            elif "polkit" not in err_txt.lower() and "auth" not in err_txt.lower() and "dismissed" not in err_txt.lower():
+                err_txt = f"Échec de l'élévation de privilèges (code {rc_exit}) : {err_txt}" if rc_exit is not None else err_txt
             return None, err_txt
 
         client = cls(proc)
@@ -382,16 +391,16 @@ def _select_launcher() -> tuple:
     has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     has_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
 
-    # En session graphique (ou sans TTY), pkexec affiche la fenêtre Polkit standard
+    # En session graphique (ou sans TTY), pkexec affiche la fenêtre Polkit standard ; -I isole Python (ignore PYTHONPATH/site utilisateur)
     if shutil.which("pkexec") and (has_display or not has_tty):
-        return "pkexec", ["pkexec", py_exe, "-u", _HELPER_PATH]
+        return "pkexec", ["pkexec", py_exe, "-I", "-u", _HELPER_PATH]
 
     # En CLI sans interface graphique avec terminal : `sudo -v` puis assistant `sudo -n`
     if shutil.which("sudo"):
-        return "sudo", [py_exe, "-u", _HELPER_PATH]
+        return "sudo", [py_exe, "-I", "-u", _HELPER_PATH]
 
     if shutil.which("pkexec"):
-        return "pkexec", ["pkexec", py_exe, "-u", _HELPER_PATH]
+        return "pkexec", ["pkexec", py_exe, "-I", "-u", _HELPER_PATH]
 
     raise FileNotFoundError("Ni pkexec ni sudo ne sont disponibles sur le système.")
 
@@ -399,15 +408,17 @@ def _select_launcher() -> tuple:
 def ensure_elevated_session() -> tuple:
     """Garantit une session privilégiée (uid=0, `sudo -n` ou assistant persistant démarré une fois).
 
+    Le lancement interactif (jusqu'à 120 s) se fait sous `_LAUNCH_LOCK` et hors `_HELPER_LOCK` afin que
+    `is_session_elevated()` / `_active_helper()` ne figent jamais le thread d'interface GTK.
     Retourne `(True, "")` si prêt, ou `(False, message_erreur)` si l'utilisateur annule ou refuse.
     Lève `FileNotFoundError` si ni `pkexec` ni `sudo` ne sont disponibles.
     """
-    if is_root() or has_sudo_nopasswd():
+    if is_root() or has_sudo_nopasswd() or _active_helper() is not None:
         return True, ""
 
-    with _HELPER_LOCK:
+    with _LAUNCH_LOCK:
         global _HELPER
-        if _HELPER is not None and _HELPER.is_alive():
+        if _active_helper() is not None:
             return True, ""
         if has_sudo_nopasswd():
             return True, ""
@@ -420,8 +431,9 @@ def ensure_elevated_session() -> tuple:
                     r = subprocess.run(["sudo", "-v"], timeout=120)
                     if r.returncode != 0:
                         return False, "Authentification sudo annulée ou refusée."
-                    _SUDO_CACHE["ok"] = True
-                    _SUDO_CACHE["ts"] = time.monotonic()
+                    with _SUDO_LOCK:
+                        _SUDO_CACHE["ok"] = True
+                        _SUDO_CACHE["ts"] = time.monotonic()
                 except subprocess.TimeoutExpired:
                     return False, "Délai d'authentification sudo dépassé."
                 except Exception as e:
@@ -433,7 +445,8 @@ def ensure_elevated_session() -> tuple:
         client, err = _PrivHelperClient.launch(launcher)
         if client is None:
             return False, err
-        _HELPER = client
+        with _HELPER_LOCK:
+            _HELPER = client
         return True, ""
 
 
@@ -448,18 +461,21 @@ def start_elevated_job(cmd_args: list, env: Optional[dict] = None) -> ElevatedPr
         raise PermissionError(err or "Authentification Polkit / sudo annulée ou refusée.")
     client = _active_helper()
     if client is None:
-        # Cas sudo -n ou uid=0 : démarrer via assistant si lancé sous sudo -n n'était pas souhaité,
-        # sinon relancer explicitement via helper sudo -n pour disposer d'une poignée ElevatedProcess.
+        # Cas sudo -n ou uid=0 : démarrer l'assistant sans invite pour disposer d'une poignée ElevatedProcess.
         py_exe = sys.executable or shutil.which("python3") or "python3"
         prefix = [] if is_root() else ["sudo", "-n"]
-        with _HELPER_LOCK:
+        with _LAUNCH_LOCK:
             global _HELPER
-            if _HELPER is None or not _HELPER.is_alive():
-                client, l_err = _PrivHelperClient.launch(prefix + [py_exe, "-u", _HELPER_PATH], auth_timeout_s=15.0)
-                if client is None:
+            client = _active_helper()
+            if client is None:
+                new_client, l_err = _PrivHelperClient.launch(
+                    prefix + [py_exe, "-I", "-u", _HELPER_PATH], auth_timeout_s=15.0
+                )
+                if new_client is None:
                     raise RuntimeError(l_err)
-                _HELPER = client
-            client = _HELPER
+                with _HELPER_LOCK:
+                    _HELPER = new_client
+                client = new_client
     return client.start_job(cmd_args, env=env)
 
 

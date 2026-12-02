@@ -66,6 +66,28 @@ class TestSafetyDiskProtection(unittest.TestCase):
         self.assertEqual(lvl, "ok")
         self.assertEqual(msg, "")
 
+    def test_block_raw_write_when_os_disks_empty_or_check_fails(self):
+        # Racine ZFS/overlay sans /dev/ -> os_disks() vide -> DOIT bloquer toute écriture brute
+        with mock.patch("os.path.exists", return_value=True), \
+             mock.patch.object(safety, "disks_for_target", return_value={"nvme0n1"}), \
+             mock.patch.object(safety, "os_disks", return_value=set()):
+            lvl, msg = safety.check_write_target("/dev/nvme0n1", raw_device=True, writes=True)
+        self.assertEqual(lvl, "block")
+        self.assertIn("disque système", msg)
+
+        # Exception lors de la vérification d'une cible brute en écriture -> DOIT bloquer (fail-closed)
+        with mock.patch("os.path.exists", return_value=True), \
+             mock.patch.object(safety, "disks_for_target", side_effect=RuntimeError("sysfs hs")):
+            lvl_exc, msg_exc = safety.check_write_target("/dev/nvme0n1", raw_device=True, writes=True)
+        self.assertEqual(lvl_exc, "block")
+        self.assertIn("bloquée par sécurité", msg_exc)
+
+        # Exception sur une cible fichier non brute -> reste warn (non destructif)
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(safety, "disks_for_target", side_effect=RuntimeError("findmnt hs")):
+            lvl_f, _ = safety.check_write_target(td, raw_device=False, writes=True)
+        self.assertEqual(lvl_f, "warn")
+
 
 class TestDmesgMonitor(unittest.TestCase):
     """Vérifie la lecture et le filtrage des journaux noyau."""

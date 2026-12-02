@@ -203,7 +203,13 @@ def check_write_target(path: str, raw_device: bool = False, writes: bool = True,
             if not writes:
                 return "ok", ""
             target = disks_for_target(path)
+            if not target:
+                return "block", (f"REFUSÉ : impossible d'identifier le disque physique de {path}. "
+                                 "Écriture brute bloquée par sécurité.")
             os_set = os_disks()
+            if not os_set:
+                return "block", (f"REFUSÉ : impossible d'identifier le disque système (racine ZFS, overlay ou "
+                                 f"/proc/mounts illisible). Écriture brute sur {path} bloquée par sécurité.")
             clash = sorted(target & os_set)
             if clash:
                 return "block", (f"REFUSÉ : {path} est le disque système ({', '.join(clash)}). "
@@ -224,7 +230,10 @@ def check_write_target(path: str, raw_device: bool = False, writes: bool = True,
             if disks_for_target(d) & os_disks():
                 return "warn", (f"Le fichier de test sera créé sur le disque système ({d}) : "
                                 "résultats non représentatifs d'un disque de données.")
-    except Exception as e:  # best-effort : ne jamais planter
+    except Exception as e:  # best-effort sans crash, mais fail-closed sur écriture brute /dev/
+        if is_raw and writes:
+            return "block", (f"REFUSÉ : vérification de la cible brute impossible ({e}). "
+                             "Écriture bloquée par sécurité.")
         return "warn", f"Vérification de la cible impossible ({e})"
     return "ok", ""
 

@@ -140,6 +140,71 @@ class TestPrivilegedSingleSession(unittest.TestCase):
             self.assertLess(elapsed, 3.0)
             self.assertIn("dismissed", r.stderr.lower())
 
+    def test_launcher_uses_isolated_python_and_does_not_block_ui_during_auth(self):
+        with mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("pkexec", "sudo", "python3") else None), \
+             mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+            kind, cmd = privileged._select_launcher()
+        self.assertEqual(kind, "pkexec")
+        self.assertIn("-I", cmd)
+
+        # Pendant qu'un thread attend l'invite Polkit (simulé 0,4 s), is_session_elevated() ne doit PAS bloquer
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_launch(launcher_cmd, auth_timeout_s=120.0):
+            entered.set()
+            release.wait(timeout=3.0)
+            return None, "Authentification annulée"
+
+        with mock.patch.object(privileged, "is_root", return_value=False), \
+             mock.patch.object(privileged, "has_sudo_nopasswd", return_value=False), \
+             mock.patch.object(privileged, "_select_launcher", return_value=("pkexec", ["pkexec", "python3", "-I", "-u", "h.py"])), \
+             mock.patch.object(privileged._PrivHelperClient, "launch", side_effect=slow_launch):
+            th = threading.Thread(target=privileged.ensure_elevated_session)
+            th.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            t0 = time.monotonic()
+            elev = privileged.is_session_elevated()
+            dt = time.monotonic() - t0
+            release.set()
+            th.join(timeout=3.0)
+        self.assertFalse(elev)
+        self.assertLess(dt, 0.25, f"is_session_elevated() bloqué {dt:.2f}s pendant l'authentification")
+
+    def test_helper_allowlist_env_sanitization_and_duplicate_job_id(self):
+        helper_path = os.path.join(ROOT, "core", "priv_helper.py")
+        client, err = privileged._PrivHelperClient.launch([sys.executable, "-I", "-u", helper_path], auth_timeout_s=10.0)
+        self.assertIsNotNone(client, f"Échec lancement helper : {err}")
+        try:
+            # 1. Binaire non autorisé refusé
+            r_bad = client.run(["rm", "-rf", "/tmp/nonexistent"])
+            self.assertEqual(r_bad.returncode, 126)
+            self.assertIn("non autorisée", r_bad.stderr)
+
+            # 2. Variables env dangereuses filtrées (LD_PRELOAD / PYTHONPATH bloquées, CUDA_VISIBLE_DEVICES conservée)
+            r_env = client.run(
+                [sys.executable, "-c",
+                 "import json, os; print(json.dumps({'lp': os.environ.get('LD_PRELOAD'), 'pp': os.environ.get('PYTHONPATH'), 'cu': os.environ.get('CUDA_VISIBLE_DEVICES')}))"],
+                env={"LD_PRELOAD": "/tmp/evil.so", "PYTHONPATH": "/tmp/evil", "CUDA_VISIBLE_DEVICES": "0"},
+            )
+            self.assertEqual(r_env.returncode, 0)
+            env_seen = json.loads(r_env.stdout.strip())
+            self.assertIsNone(env_seen["lp"])
+            self.assertIsNone(env_seen["pp"])
+            self.assertEqual(env_seen["cu"], "0")
+
+            # 3. job_id dupliqué refusé tant que le premier job est actif
+            job = client.start_job([sys.executable, "-c", "import time; time.sleep(10)"])
+            try:
+                dup = client._request("start", timeout_s=5.0, job_id=job.job_id, cmd=[sys.executable, "-c", "print(1)"])
+                self.assertFalse(dup.get("ok"))
+                self.assertIn("déjà actif", dup.get("error", ""))
+            finally:
+                job.stop_elevated("KILL")
+                job.wait(timeout=5)
+        finally:
+            client.close()
+
 
 class TestFioSuiteSingleAuth(unittest.TestCase):
     """Simule une suite fio multi-étapes sur /dev/nvme1n1 avec un faux fio : 1 seule autorisation."""
