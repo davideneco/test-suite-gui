@@ -29,7 +29,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.29"
+VERSION    = "1.0.30"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -2103,6 +2103,20 @@ def _nav_short_name(name: str, cat: str) -> str:
     return name
 
 
+def _set_search_placeholder(widget, text: str) -> None:
+    """Définit le texte indicatif d'un Gtk.SearchEntry même sous GTK < 4.10 (ex. Ubuntu 22.04 / GTK 4.6)."""
+    if hasattr(widget, "set_placeholder_text"):
+        widget.set_placeholder_text(text)
+        return
+    try:
+        widget.set_property("placeholder-text", text)
+    except Exception:
+        try:
+            widget.set_tooltip_text(text)
+        except Exception:
+            pass
+
+
 class BenchWindow(Adw.ApplicationWindow):
 
     def __init__(self, app):
@@ -2487,7 +2501,7 @@ class BenchWindow(Adw.ApplicationWindow):
 
         self._nav_groups: list = []            # [(bouton d'en-tête, revealer, [(bouton, texte)])]
         search = Gtk.SearchEntry()
-        search.set_placeholder_text("Rechercher… (Ctrl+F)")
+        _set_search_placeholder(search, "Rechercher… (Ctrl+F)")
         self._nav_search = search
         search.add_css_class("sidebar-search")
         search.connect("search-changed", self._on_nav_search)

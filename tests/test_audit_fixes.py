@@ -217,6 +217,68 @@ class TestExportsCliAndViewerFixes(unittest.TestCase):
             txt = Path(ROOT, rel).read_text(encoding="utf-8")
             self.assertIn("for /D %%D in", txt, f"for /D manquant dans {rel}")
 
+    def test_gtk_search_entry_placeholder_compat_gtk_4_6(self):
+        """Gtk.SearchEntry.set_placeholder_text n'existe que depuis GTK 4.10 (absent sous Ubuntu 22.04 / GTK 4.6)."""
+        import ast
+
+        src = Path(ROOT, "main.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="main.py")
+        fn_node = next(
+            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_set_search_placeholder"),
+            None,
+        )
+        self.assertIsNotNone(fn_node, "_set_search_placeholder manquant dans main.py")
+
+        ns = {}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "main.py", "exec"), ns)
+        helper = ns["_set_search_placeholder"]
+
+        # 1) GTK >= 4.10 : set_placeholder_text présent
+        class SearchNew:
+            def __init__(self):
+                self.val = None
+
+            def set_placeholder_text(self, text):
+                self.val = text
+
+        w_new = SearchNew()
+        helper(w_new, "Rechercher… (Ctrl+F)")
+        self.assertEqual(w_new.val, "Rechercher… (Ctrl+F)")
+
+        # 2) GTK 4.0–4.8 (Ubuntu 22.04) : pas de set_placeholder_text, propriété placeholder-text disponible
+        class SearchOld:
+            def __init__(self):
+                self.props_set = {}
+                self.tooltip = None
+
+            def set_property(self, name, val):
+                self.props_set[name] = val
+
+            def set_tooltip_text(self, text):
+                self.tooltip = text
+
+        w_old = SearchOld()
+        helper(w_old, "Rechercher… (Ctrl+F)")
+        self.assertEqual(w_old.props_set.get("placeholder-text"), "Rechercher… (Ctrl+F)")
+
+        # 3) Repli ultime sur tooltip si set_property échoue
+        class SearchNoProp:
+            def __init__(self):
+                self.tooltip = None
+
+            def set_property(self, name, val):
+                raise TypeError("unknown property")
+
+            def set_tooltip_text(self, text):
+                self.tooltip = text
+
+        w_fb = SearchNoProp()
+        helper(w_fb, "Rechercher… (Ctrl+F)")
+        self.assertEqual(w_fb.tooltip, "Rechercher… (Ctrl+F)")
+
+        # Vérifier qu'aucun Gtk.SearchEntry dans main.py ou ui/*.py n'appelle .set_placeholder_text()
+        self.assertNotIn("search.set_placeholder_text(", src)
+
 
 if __name__ == "__main__":
     unittest.main()

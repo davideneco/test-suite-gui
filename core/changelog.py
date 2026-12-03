@@ -2,6 +2,11 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.30 — démarrage GTK 4.0–4.8 (<tt>Gtk.SearchEntry</tt> sans <tt>set_placeholder_text</tt>) :</b> "
+    "correction du crash au lancement (<tt>AttributeError: 'SearchEntry' object has no attribute 'set_placeholder_text'</tt>) "
+    "sur les systèmes équipés de GTK &lt; 4.10 (comme Ubuntu 22.04 / GTK 4.6). "
+    "Ajout de <tt>_set_search_placeholder()</tt> dans <tt>main.py</tt> qui bascule automatiquement sur "
+    "<tt>set_property(\"placeholder-text\", …)</tt> (ou info-bulle en dernier recours) lorsque la méthode n’est pas disponible.",
     "<b>Version 1.0.29 — graphiques HTML (axe Y à 0 sur débit, puissance et charge)</b> : "
     "dans les rapports HTML (<tt>exporters/html_report.py</tt> et <tt>--optimize-html</tt>), l’axe Y "
     "démarre désormais à <tt>0</tt> (<tt>beginAtZero</tt>) pour les courbes et histogrammes de débit, "
