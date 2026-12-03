@@ -290,9 +290,12 @@ global.Chart = function(canvas, cfg) {{
 global.Chart.instances = {{}};
 {main_js}
 
-// 1) GPU actif -> les filtres GPU (Cœurs / Hotspots / VRAM) doivent apparaître
+// 1) GPU actif -> les filtres GPU (Cœurs / Hotspots / VRAM) doivent apparaître et Y ne commence pas à 0 sur temp
 els.benchSelect.value = '0';
 els.benchSelect.onchange();
+if (mainChart.cfg.options.scales.y.beginAtZero !== false) {{
+  throw new Error('beginAtZero attendu false pour temp, obtenu ' + mainChart.cfg.options.scales.y.beginAtZero);
+}}
 const gpuFilters = els.chartQuickFilters.innerHTML;
 if (!gpuFilters.includes('Cœurs') || !gpuFilters.includes('Hotspots') || !gpuFilters.includes('VRAM')) {{
   throw new Error('Filtres GPU manquants: ' + gpuFilters);
@@ -311,9 +314,17 @@ if (!els.statGrid.innerHTML.includes('Test en erreur')) {{
   throw new Error('Carte erreur manquante: ' + els.statGrid.innerHTML);
 }}
 
-// 3) Bascule vers FIO multi-disques (index 2) -> Débit par disque (4 barres), Température = 4 disques nommés (pas 6 doublons)
+// 3) Bascule vers FIO multi-disques (index 2) -> Débit par disque (4 barres, Y à 0), Température = 4 disques nommés (Y auto)
 els.benchSelect.value = '2';
 els.benchSelect.onchange();
+if (mainChart.cfg.options.scales.y.beginAtZero !== true) {{
+  throw new Error('beginAtZero attendu true pour throughput, obtenu ' + mainChart.cfg.options.scales.y.beginAtZero);
+}}
+setActiveMetric('temp');
+buildMainChart();
+if (mainChart.cfg.options.scales.y.beginAtZero !== false) {{
+  throw new Error('beginAtZero attendu false pour temp FIO, obtenu ' + mainChart.cfg.options.scales.y.beginAtZero);
+}}
 const tputScalars = groupScalars(payload.results[2], 'throughput');
 if (tputScalars.length !== 4 || !tputScalars[0].label.includes('nvme0n1') || !tputScalars[1].label.includes('sda')) {{
   throw new Error('Débit par disque incorrect: ' + JSON.stringify(tputScalars));
@@ -329,6 +340,9 @@ if (labels[0] !== 'nvme0n1 — Température' || labels[1] !== 'sda — Températ
 const pwrSer = groupSeries(payload.results[2], 'power').series;
 if (pwrSer.length !== 0) {{
   throw new Error('Courbes puissance à 0 non filtrées: ' + JSON.stringify(pwrSer));
+}}
+if (!yBeginsAtZero('throughput') || !yBeginsAtZero('iops') || !yBeginsAtZero('power') || yBeginsAtZero('temp') || yBeginsAtZero('voltage')) {{
+  throw new Error('yBeginsAtZero incohérent');
 }}
 console.log('NODE_VALIDATION_OK');
 """
