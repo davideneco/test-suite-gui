@@ -1310,32 +1310,221 @@ def _add_power_cap_metrics(metrics: dict, series: dict, gpu_indices=None) -> Non
         metrics[f"gpu{i}_power_cap_pct"] = round(100.0 * med / cap, 1)
 
 
+_BMC_DISPLAY_RE = re.compile(
+    r"\b(aspeed|matrox|cirrus|bochs|qxl|vmware\s+svga|virtio|llvmpipe|microsoft\s+basic|mgag200)\b",
+    re.I,
+)
+
+
+def _short_pci_label(pci: str) -> str:
+    """Raccourcit 0000:43:00.0 → 43:00.0 (conserve les domaines non nuls)."""
+    s = str(pci or "").strip()
+    if not s or s == "-":
+        return ""
+    if s.startswith("00000000:"):
+        return s[9:]
+    if s.startswith("0000:"):
+        return s[5:]
+    return s
+
+
+def _fmt_vram_gb(vram_mb) -> str:
+    """Formate une capacité VRAM en Mo vers un libellé court (ex. '24 Go')."""
+    try:
+        mb = float(str(vram_mb).strip())
+        if mb <= 0:
+            return ""
+        gb = mb / 1024.0
+        return f"{gb:.0f} Go" if gb >= 1.0 else f"{int(mb)} Mo"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _guess_vendor(name: str, fallback: str = "") -> str:
+    """Déduit le fabricant d'un GPU depuis son nom/vendeur."""
+    txt = f"{fallback} {name}".lower()
+    if "nvidia" in txt or "geforce" in txt or "quadro" in txt or "tesla" in txt or "rtx" in txt:
+        return "NVIDIA"
+    if "intel" in txt or "arc(" in txt or "arc " in txt or "iris" in txt or "uhd" in txt:
+        return "Intel"
+    if "amd" in txt or "radeon" in txt or "instinct" in txt or "advanced micro" in txt or "ati" in txt:
+        return "AMD"
+    return fallback or "Autre"
+
+
+def discover_selectable_gpus(kind: str = "all") -> list:
+    """Retourne les GPU sélectionnables pour les listes déroulantes UI :
+    [{'id', 'label', 'short_label', 'vendor', 'pci_bus', 'vram_mb', 'source'}, ...].
+
+    `kind` :
+    - 'nvidia'  : GPU NVIDIA (indices nvidia-smi : 0, 1…) pour gpu-burn / gpu-fryer / nvbandwidth / DCGM.
+    - 'oclburn' : GPU OpenCL vus par oclburn (mappés sur l'index PCIe de get_gpu_info quand disponible).
+    - 'clpeak'  : GPU OpenCL (indices 0..N-1 attendus par clpeak).
+    - 'vulkan'  : GPU Vulkan réels (indices 0..N-1 attendus par vkpeak).
+    - 'all'     : tous les GPU de calcul détectés (NVIDIA, AMD, Intel ; puces BMC ASPEED/Matrox exclues).
+    """
+    kind = (kind or "all").strip().lower()
+    sys_gpus = []
+    try:
+        from core.system_info import get_gpu_info, _normalize_pci_bus
+        sys_gpus = get_gpu_info() or []
+    except Exception:
+        def _normalize_pci_bus(b):
+            return str(b or "").strip()
+
+    pci_to_sys: dict = {}
+    for gi, g in enumerate(sys_gpus):
+        bus = _normalize_pci_bus(g.get("pci_bus", "")).lower()
+        if bus:
+            pci_to_sys[bus] = (gi, g)
+
+    def _mk(gid: str, name: str, vendor: str = "", pci: str = "", vram_mb=0, source: str = "", extra: str = "") -> dict:
+        clean_name = re.sub(r"\s+", " ", str(name or f"GPU {gid}")).strip()
+        if len(clean_name) > 58:
+            clean_name = clean_name[:55] + "…"
+        vnd = _guess_vendor(clean_name, vendor)
+        meta = [x for x in (_short_pci_label(pci), _fmt_vram_gb(vram_mb), extra) if x]
+        suffix = f" [{' · '.join(meta)}]" if meta else ""
+        return {
+            "id": str(gid),
+            "label": f"GPU {gid} — {clean_name}{suffix}",
+            "short_label": f"GPU {gid}",
+            "vendor": vnd,
+            "pci_bus": str(pci or ""),
+            "vram_mb": vram_mb,
+            "source": source,
+        }
+
+    def _from_nvidia() -> list:
+        out_items = []
+        try:
+            if nvidia_smi_usable():
+                rc, out, _ = _run(
+                    ["nvidia-smi", "--query-gpu=index,name,pci.bus_id,memory.total", "--format=csv,noheader,nounits"],
+                    timeout=6,
+                )
+                if rc == 0 and out.strip():
+                    for line in out.splitlines():
+                        parts = [p.strip() for p in line.split(",")]
+                        if parts and parts[0].isdigit():
+                            idx = parts[0]
+                            nm = parts[1] if len(parts) > 1 else f"NVIDIA GPU {idx}"
+                            bus = _normalize_pci_bus(parts[2]) if len(parts) > 2 else ""
+                            vmb = parts[3] if len(parts) > 3 else 0
+                            out_items.append(_mk(idx, nm, "NVIDIA", bus, vmb, "nvidia-smi"))
+        except Exception:
+            pass
+        if not out_items:
+            nv_pos = 0
+            for g in sys_gpus:
+                if g.get("fabricant") == "NVIDIA":
+                    out_items.append(_mk(str(nv_pos), g.get("nom") or g.get("modele") or f"NVIDIA GPU {nv_pos}",
+                                         "NVIDIA", g.get("pci_bus", ""), g.get("vram_total_mo", 0), "sysinfo"))
+                    nv_pos += 1
+        return out_items
+
+    def _compute_sys_gpus(reindex: bool = False) -> list:
+        out_items = []
+        pos = 0
+        for gi, g in enumerate(sys_gpus):
+            nm = g.get("nom") or g.get("modele") or f"GPU {gi}"
+            if _BMC_DISPLAY_RE.search(nm):
+                continue
+            gid = str(pos) if reindex else str(gi)
+            out_items.append(_mk(gid, nm, g.get("fabricant", ""), g.get("pci_bus", ""),
+                                 g.get("vram_total_mo", 0), "sysinfo"))
+            pos += 1
+        return out_items
+
+    if kind == "nvidia":
+        return _from_nvidia()
+
+    if kind == "oclburn":
+        if _opencl_icd_present():
+            binary, _ = _oclburn_binary()
+            if binary:
+                devs = _oclburn_devices(binary)
+                if devs:
+                    items = []
+                    for pos, d in enumerate(devs):
+                        pci = _normalize_pci_bus(d.get("pci", "")).lower()
+                        if pci and pci in pci_to_sys:
+                            gi, sg = pci_to_sys[pci]
+                            gid = str(gi)
+                            vnd = sg.get("fabricant") or d.get("vendor", "")
+                            vmb = d.get("mem_mb") or sg.get("vram_total_mo", 0)
+                        else:
+                            gid = str(d.get("idx", pos))
+                            vnd = d.get("vendor", "")
+                            vmb = d.get("mem_mb", 0)
+                        items.append(_mk(gid, d.get("name", ""), vnd, d.get("pci", ""), vmb, "oclburn", "OpenCL"))
+                    return items
+        # Repli sur clinfo ou inventaire système (hors BMC)
+        cl_devs = [d for d in _clinfo_devices() if not _CPU_NAME_RE.search(d[3])]
+        if cl_devs:
+            return [_mk(str(i), dn, "", "", 0, "clinfo", "OpenCL") for i, (_pi, _di, _pn, dn) in enumerate(cl_devs)]
+        return _compute_sys_gpus(reindex=False)
+
+    if kind == "clpeak":
+        cl_devs = [d for d in _clinfo_devices() if not _CPU_NAME_RE.search(d[3])]
+        if cl_devs:
+            return [_mk(str(i), dn, "", "", 0, "clinfo", "OpenCL") for i, (_pi, _di, _pn, dn) in enumerate(cl_devs)]
+        if _opencl_icd_present():
+            binary, _ = _oclburn_binary()
+            if binary:
+                devs = _oclburn_devices(binary)
+                if devs:
+                    return [_mk(str(i), d.get("name", ""), d.get("vendor", ""), d.get("pci", ""),
+                                d.get("mem_mb", 0), "oclburn", "OpenCL") for i, d in enumerate(devs)]
+        return _compute_sys_gpus(reindex=True)
+
+    if kind == "vulkan":
+        vk_gpus = _vulkan_gpu_devices()
+        if vk_gpus:
+            return [_mk(str(i), nm, "", "", 0, "vulkan", f"Vulkan #{vk_idx}") for i, (vk_idx, nm) in enumerate(vk_gpus)]
+        return _compute_sys_gpus(reindex=True)
+
+    # kind == "all"
+    items = _compute_sys_gpus(reindex=False)
+    if items:
+        return items
+    if _opencl_icd_present():
+        binary, _ = _oclburn_binary()
+        if binary:
+            devs = _oclburn_devices(binary)
+            if devs:
+                return [_mk(str(i), d.get("name", ""), d.get("vendor", ""), d.get("pci", ""),
+                            d.get("mem_mb", 0), "oclburn", "OpenCL") for i, d in enumerate(devs)]
+    return []
+
+
 @with_fault_watch
 def bench_gpu_oclburn(
     time_s: int = 300,
     vram_pct: int = 90,
-    mode: str = "all",
+    mode: str = "power",
     verification: str = "max",
     target_gpus: str = "",
     cb: ProgressCb = None,
     kill_event: "threading.Event | None" = None,
     series_cb: SeriesCb = None
 ) -> BenchmarkResult:
-    """Burn GPU OpenCL à 100 % avec vérification des résultats — Intel, AMD, NVIDIA (tout GPU avec un pilote OpenCL).
+    """Burn GPU OpenCL universel à 100 % avec vérification des résultats — Intel, AMD, NVIDIA (tout GPU OpenCL).
 
-    Lance `oclburn` (source `third_party/benchsuite_oclburn/oclburn.c`, compilée avec gcc) : noyaux entiers exacts, FP32 FMA et FP16
-    en continu + test de motifs sur `vram_pct` % de la VRAM, en même temps, sur chaque GPU ciblé. Chaque résultat est comparé à une
-    référence : toute erreur de calcul ou de mémoire est comptée (`compute_errors` / `memory_errors`) et fait échouer le verdict.
-    `mode` : power (FP32 FMA pur en continu sans concurrence mémoire — puissance maximale plate au TDP + vérification d'erreurs,
-    recommandé pour chauffe stable Intel/AMD/NVIDIA) | all | compute | memory.
-    `verification` : max (contrôle des noyaux flottants à chaque série de FMA, recommandé) | balanced | power.
-    « GPU cibles » = indices de la fiche GPU ; ils sont associés aux périphériques OpenCL par adresse PCI quand le pilote la donne.
-    Compilation et pilote OpenCL absents → test ignoré avec la marche à suivre.
+    Lance `oclburn` (source `third_party/benchsuite_oclburn/oclburn.c`, compilée avec gcc) :
+    - `mode="power"` (défaut) : chauffe TDP maximale stable et plate (FP32 FMA haute entropie + INT32 dual-issue +
+      trafic continu VRAM/L2 intégré sans dents de scie, file 3 lots en vol, workgroups explicites) + vérification
+      bit-à-bit des erreurs de calcul/mémoire (`compute_errors`). Recommandé pour les tests thermiques.
+    - `mode="all"` : noyaux entiers exacts, FP32 FMA, FP16 + test de motifs sur `vram_pct` % de la VRAM en parallèle.
+    - `mode="compute"` : noyaux de calcul seuls (entiers, FP32, FP16).
+    - `mode="memory"` : test de motifs sur `vram_pct` % de la VRAM seule.
+    `verification` : max (contrôle à chaque série de FMA, recommandé) | balanced | power.
+    « GPU cibles » = indices de la fiche GPU ; associés aux périphériques OpenCL par adresse PCIe quand disponible.
     """
     target_gpus = _normalize_gpu_list(target_gpus)
     time_s = max(10, int(time_s or 300))
     vram_pct = max(5, min(95, int(vram_pct or 90)))
-    mode = mode if mode in ("all", "power", "compute", "memory") else "all"
+    mode = mode if mode in ("all", "power", "compute", "memory") else "power"
     name = "GPU — Burn OpenCL puissance constante" if mode == "power" else "GPU — Burn OpenCL vérifié"
     fold = {"max": "1", "balanced": "2", "power": "4"}.get(str(verification), "1")
     binary, err = _oclburn_binary()
@@ -1348,7 +1537,7 @@ def bench_gpu_oclburn(
         msg = "oclburn ne voit aucun GPU OpenCL. " + _OPENCL_HINT
         return BenchmarkResult(name, "GPU", None, "GFLOPS", 0, msg, status="error", metrics={"erreur": msg})
 
-    # Association périphérique OpenCL ↔ GPU de la fiche (télémétrie) par adresse PCI ; sinon repli sur l'ordre de la liste OpenCL
+    # Association périphérique OpenCL ↔ GPU de la fiche (télémétrie) par adresse PCI ; sinon repli sur l'ordre OpenCL
     pci_to_gpu: dict = {}
     try:
         from core.system_info import get_gpu_info, _normalize_pci_bus
@@ -1363,12 +1552,15 @@ def bench_gpu_oclburn(
     if want and mapped:
         chosen = [pos for pos in range(len(devs)) if cl_to_gpu[pos] in want]
     elif want:
-        chosen = _select_indices(len(devs), target_gpus)      # pas d'adresse PCI : indices pris dans l'ordre OpenCL (clinfo -l)
+        chosen = _select_indices(len(devs), target_gpus)      # pas d'adresse PCI : indices pris dans l'ordre OpenCL
     else:
         chosen = list(range(len(devs)))
     if not chosen:
-        msg = f"Aucun GPU OpenCL ne correspond à la sélection ({target_gpus}) ; GPU OpenCL vus : " + ", ".join(
-            f"{i}={d.get('name', '')} ({d.get('pci', '-')})" for i, d in enumerate(devs))
+        seen_txt = ", ".join(
+            f"{cl_to_gpu[i] if mapped else i}={d.get('name', '')} ({d.get('pci', '-')})"
+            for i, d in enumerate(devs)
+        )
+        msg = f"Aucun GPU OpenCL ne correspond à la sélection ({target_gpus}) ; GPU OpenCL vus : {seen_txt}"
         return BenchmarkResult(name, "GPU", None, "GFLOPS", 0, msg, status="error", metrics={"erreur": msg})
     cmd = [binary, "-d", ",".join(str(devs[i].get("idx", i)) for i in chosen), "-t", str(time_s), "-m", str(vram_pct), "-M", mode,
            "-F", fold, "-i", "5"] + _oclburn_extra_args()
@@ -1377,6 +1569,8 @@ def bench_gpu_oclburn(
         cmd, os.environ.copy(), lambda l: l.startswith("STAT "), "oclburn", cb, kill_event, series_cb, target_gpus,
         time_s=time_s, relaunch=False, grace_s=180)
     metrics: dict = {"command": " ".join(cmd), "burn_time_s": time_s, "oclburn_mode": mode, "oclburn_verification": verification}
+    if target_gpus:
+        metrics["target_gpus"] = target_gpus
     if want and not mapped:
         metrics["avertissement"] = "adresse PCI des périphériques OpenCL indisponible : GPU cibles interprétés dans l'ordre d'OpenCL (clinfo -l)"
     results, stats, fails, errlines = {}, {}, [], []
@@ -1393,7 +1587,18 @@ def bench_gpu_oclburn(
         elif line.startswith("MEMORY "):
             metrics[f"oclburn_dev{kv.get('dev', '?')}_mem_buffers"] = kv.get("buffers")
         elif line.startswith("START "):
-            metrics[f"oclburn_dev{kv.get('dev', '?')}_vram_pct"] = kv.get("vram_pct")      # pourcentage réellement appliqué (iGPU : plafonné)
+            dv = kv.get("dev", "?")
+            metrics[f"oclburn_dev{dv}_vram_pct"] = kv.get("vram_pct")
+            if kv.get("platform"):
+                metrics[f"oclburn_dev{dv}_platform"] = kv.get("platform")
+            if kv.get("pci") and kv.get("pci") != "-":
+                metrics[f"oclburn_dev{dv}_pci"] = kv.get("pci")
+        elif line.startswith("CALIB "):
+            dv = kv.get("dev", "?")
+            if kv.get("wg"):
+                metrics[f"oclburn_dev{dv}_wg"] = kv.get("wg")
+            if kv.get("vram_stream_mb") and kv.get("vram_stream_mb") != "0":
+                metrics[f"oclburn_dev{dv}_vram_stream_mb"] = kv.get("vram_stream_mb")
     def fnum(kv, k, dflt=0.0):
         try:
             return float(kv.get(k, dflt))

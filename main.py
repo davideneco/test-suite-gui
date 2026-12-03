@@ -20,7 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.benchmarks import (CATALOG, CAT_COLORS, CAT_ORDER,
                                BenchmarkResult, get_system_info, tool_exists,
-                               get_ram_total_mb, set_custom_tool_path)
+                               get_ram_total_mb, set_custom_tool_path,
+                               discover_selectable_gpus)
 from core import theme
 from core.safety import nvidia_smi_usable
 from exporters.export import (export_html, export_all, save_to_history, load_history, clear_history,
@@ -29,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.30"
+VERSION    = "1.0.31"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -221,6 +222,8 @@ button.toggle:checked, togglebutton:checked { background-color:#2a1a10; color:#f
 linkbutton > button, button.link { background:transparent; border:none; color:#7aa2f7; padding:2px 6px; box-shadow:none; }
 linkbutton > button:hover { color:#9ec1ff; background:transparent; }
 dropdown > button { background-color:#0a0a0a; border:1px solid #2a2a2a; }
+.gpu-picker-btn > button { background-color:#0a0a0a; border:1px solid #2a2a2a; border-radius:8px; padding:4px 10px; }
+.gpu-picker-btn > button:hover { border-color:#ff6600; background-color:#1c1c1c; }
 expander title { color:#cfcfcf; font-weight:600; }
 scrolledwindow, viewport { background-color:transparent; }
 
@@ -645,43 +648,51 @@ class MultiCheck(Gtk.Box):
         return ",".join(str(v) for v, cb in self._checks if cb.get_active())
 
 
-# Liste des GPU NVIDIA [(index, libellé)] : détectée UNE fois, dans un fil, puis distribuée aux pages qui l'attendent.
-# Avant, chacune des 9 pages GPU lançait son propre nvidia-smi dans le fil de l'interface à la construction de la fenêtre
-# (≈ 0,5 s chacune, jusqu'à 4 s si un GPU ne répond plus).
-_NVIDIA_GPU_ITEMS = {"items": None, "waiters": [], "started": False}
+# Détection asynchrone des GPU par catégorie (nvidia / oclburn / clpeak / vulkan / all), mise en cache et distribuée aux pages.
+_GPU_ITEMS_CACHE: dict = {}
+_GPU_ITEMS_LOCK = threading.Lock()
 
 
-def nvidia_gpu_items_async(callback) -> None:
-    """Appelle `callback(items)` dans le fil GTK dès que la liste des GPU NVIDIA est connue (tout de suite si elle l'est déjà)."""
-    st = _NVIDIA_GPU_ITEMS
-    if st["items"] is not None:
-        callback(st["items"])
+def gpu_items_async(kind: str, callback, force_refresh: bool = False) -> None:
+    """Appelle `callback(items)` dans le fil GTK avec les GPU détectés pour `kind` (sans bloquer l'interface)."""
+    key = (kind or "all").strip().lower()
+    with _GPU_ITEMS_LOCK:
+        st = _GPU_ITEMS_CACHE.get(key)
+        if force_refresh or st is None:
+            st = {"items": None, "waiters": [], "started": False}
+            _GPU_ITEMS_CACHE[key] = st
+        if st["items"] is not None:
+            cached = list(st["items"])
+        else:
+            cached = None
+            st["waiters"].append(callback)
+            should_start = not st["started"]
+            if should_start:
+                st["started"] = True
+    if cached is not None:
+        callback(cached)
         return
-    st["waiters"].append(callback)
-    if st["started"]:
+    if not should_start:
         return
-    st["started"] = True
 
     def work():
-        items = []
         try:
-            import subprocess
-            if nvidia_smi_usable():
-                out = subprocess.check_output(["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
-                                              text=True, stderr=subprocess.DEVNULL, timeout=6)
-                for line in out.splitlines():
-                    idx, _, name = line.partition(",")
-                    if idx.strip().isdigit():
-                        items.append((idx.strip(), f"GPU {idx.strip()} — {name.strip()}"))
+            items = discover_selectable_gpus(key)
         except Exception:
-            pass
+            items = []
 
         def deliver():
-            st["items"] = items
-            waiters, st["waiters"] = st["waiters"], []
+            with _GPU_ITEMS_LOCK:
+                cur = _GPU_ITEMS_CACHE.get(key)
+                if cur is not st:
+                    waiters = list(st["waiters"])
+                    st["waiters"] = []
+                else:
+                    st["items"] = items
+                    waiters, st["waiters"] = st["waiters"], []
             for cb in waiters:
                 try:
-                    cb(items)
+                    cb(list(items))
                 except Exception:
                     pass
             return False
@@ -689,47 +700,178 @@ def nvidia_gpu_items_async(callback) -> None:
     threading.Thread(target=work, daemon=True).start()
 
 
+def nvidia_gpu_items_async(callback) -> None:
+    """Façade rétrocompatible : appelle `callback([(id, label), ...])` pour les GPU NVIDIA."""
+    gpu_items_async("nvidia", lambda items: callback([(g["id"], g["label"]) for g in items]))
+
+
+def format_gpu_selection_summary(items: list, selected_ids: list, loading: bool = False, manual_text: str = "") -> str:
+    """Texte compact affiché sur le bouton déroulant multi-GPU."""
+    if loading and not items:
+        return "Détection des GPU…"
+    if not items:
+        mt = ",".join(x.strip() for x in str(manual_text or "").split(",") if x.strip())
+        if mt:
+            return f"Index manuel : {mt}"
+        return "Aucun GPU détecté (cliquer pour rafraîchir)"
+    total = len(items)
+    sel_set = [str(x) for x in selected_ids]
+    if not sel_set:
+        if total == 1:
+            lbl = items[0].get("label", f"GPU {items[0].get('id', '0')}")
+            return (lbl[:42] + "…") if len(lbl) > 45 else lbl
+        return f"Tous les GPU ({total})"
+    if len(sel_set) == total and total > 1:
+        return f"Tous les GPU ({total} / {total})"
+    if len(sel_set) == 1:
+        hit = next((g for g in items if str(g.get("id")) == sel_set[0]), None)
+        lbl = hit["label"] if hit else f"GPU {sel_set[0]}"
+        return (lbl[:42] + "…") if len(lbl) > 45 else lbl
+    preview = ", ".join(f"GPU {i}" for i in sel_set[:4])
+    if len(sel_set) > 4:
+        preview += "…"
+    return f"{len(sel_set)} / {total} GPU : {preview}"
+
+
 class GpuTargetChooser(MultiCheck):
-    """Choix des GPU à tester : cases à cocher dès que la liste des GPU NVIDIA est connue (détection en arrière-plan) ;
-    sans nvidia-smi (GPU AMD / Intel) ou en attendant, un champ d'index « 0,1 ». Aucun choix = tous les GPU."""
+    """Liste déroulante multi-sélection des GPU présents (NVIDIA, AMD, Intel, OpenCL, Vulkan).
 
-    def __init__(self):
-        Gtk.Box.__init__(self, orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self._checks = []
-        self._entry = Gtk.Entry()
-        self._entry.set_size_request(160, -1)
-        self._entry.set_placeholder_text("Index des GPU, ex : 0,1 (vide = tous)")
-        self.append(self._entry)
-        nvidia_gpu_items_async(self._set_items)
+    Un Gtk.MenuButton compact ouvre un Gtk.Popover contenant les cases à cocher des GPU détectés en
+    arrière-plan, les boutons Tout cocher / Tous (auto) / Rafraîchir, et un repli manuel replié si besoin.
+    Aucun GPU coché = tous les GPU. Compatible GTK 4.0–4.16+.
+    """
 
-    def _set_items(self, items):
-        if not items:
-            return                      # pas de GPU NVIDIA : le champ d'index reste
-        typed = {x.strip() for x in self._entry.get_text().split(",") if x.strip()}
-        self.remove(self._entry)
-        fb = Gtk.FlowBox()
-        fb.set_selection_mode(Gtk.SelectionMode.NONE)
-        fb.set_max_children_per_line(2 if len(items) > 2 else 1)
-        fb.set_min_children_per_line(1)
-        fb.set_column_spacing(14)
-        fb.set_row_spacing(2)
-        for value, label in items:
-            cb = Gtk.CheckButton(label=label)
-            cb.set_active(str(value) in typed)
-            fb.append(cb)
-            self._checks.append((value, cb))
-        self.append(fb)
+    def __init__(self, kind: str = "all"):
+        Gtk.Box.__init__(self, orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._kind = (kind or "all").strip().lower()
+        self._items: list = []
+        self._checks: list = []
+        self._loading = True
+
+        self._menu_btn = Gtk.MenuButton()
+        self._menu_btn.add_css_class("gpu-picker-btn")
+        self._menu_btn.set_size_request(280, -1)
+        self._menu_btn.set_hexpand(True)
+        self._menu_btn.set_label("Détection des GPU…")
+
+        self._popover = Gtk.Popover()
+        pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pop_box.set_margin_top(10); pop_box.set_margin_bottom(10)
+        pop_box.set_margin_start(12); pop_box.set_margin_end(12)
+        pop_box.set_size_request(360, -1)
+
+        hdr = Gtk.Label(label="Sélectionner un ou plusieurs GPU (aucun coché = tous)")
+        hdr.set_halign(Gtk.Align.START)
+        hdr.add_css_class("dim-label")
+        pop_box.append(hdr)
+
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for text, state in (("Tout cocher", True), ("Tout décocher", False)):
-            b = Gtk.Button(label=text)
-            b.add_css_class("flat")
-            b.connect("clicked", lambda _b, st=state: [c.set_active(st) for _v, c in self._checks])
+        btn_all = Gtk.Button(label="Tout cocher")
+        btn_all.add_css_class("flat")
+        btn_all.connect("clicked", lambda *_: self._set_all(True))
+        btn_none = Gtk.Button(label="Tous (auto)")
+        btn_none.add_css_class("flat")
+        btn_none.set_tooltip_text("Décoche les cases individuelles pour lancer sur tous les GPU détectés")
+        btn_none.connect("clicked", lambda *_: self._set_all(False))
+        btn_ref = Gtk.Button(label="↻ Rafraîchir")
+        btn_ref.add_css_class("flat")
+        btn_ref.connect("clicked", lambda *_: self._refresh())
+        for b in (btn_all, btn_none, btn_ref):
             bar.append(b)
-        self.append(bar)
+        pop_box.append(bar)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_max_content_height(260)
+        self._list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._list_box.append(Gtk.Label(label="Détection des GPU en cours…"))
+        scroll.set_child(self._list_box)
+        pop_box.append(scroll)
+
+        # Repli manuel replié (utile uniquement si aucun GPU n'a été détecté automatiquement)
+        self._manual_exp = Gtk.Expander(label="Saisie manuelle d'index (optionnel)")
+        self._entry = Gtk.Entry()
+        self._entry.set_placeholder_text("ex : 0,1 (vide = tous)")
+        self._entry.connect("changed", lambda *_: self._update_summary())
+        self._manual_exp.set_child(self._entry)
+        pop_box.append(self._manual_exp)
+
+        self._popover.set_child(pop_box)
+        self._menu_btn.set_popover(self._popover)
+        self.append(self._menu_btn)
+
+        gpu_items_async(self._kind, self._set_items)
+
+    def _refresh(self):
+        self._loading = True
+        self._update_summary()
+        gpu_items_async(self._kind, self._set_items, force_refresh=True)
+
+    def _set_all(self, state: bool):
+        for _v, cb in self._checks:
+            cb.set_active(state)
+        self._update_summary()
+
+    def _set_items(self, items: list):
+        self._loading = False
+        prev_selected = {str(v) for v, cb in self._checks if cb.get_active()}
+        prev_selected |= {x.strip() for x in self._entry.get_text().split(",") if x.strip()}
+        self._items = list(items or [])
+        self._checks = []
+
+        child = self._list_box.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self._list_box.remove(child)
+            child = nxt
+
+        if not self._items:
+            empty = Gtk.Label(label="Aucun GPU détecté pour ce test.\nVérifiez le pilote ou cliquez sur ↻ Rafraîchir.")
+            empty.set_halign(Gtk.Align.START)
+            empty.set_wrap(True)
+            empty.add_css_class("dim-label")
+            self._list_box.append(empty)
+            self._update_summary()
+            return
+
+        for g in self._items:
+            gid = str(g.get("id", ""))
+            lbl = str(g.get("label", f"GPU {gid}"))
+            cb = Gtk.CheckButton(label=lbl)
+            cb.set_active(gid in prev_selected)
+            tip_parts = [lbl]
+            if g.get("vendor"):
+                tip_parts.append(f"Fabricant : {g['vendor']}")
+            if g.get("pci_bus"):
+                tip_parts.append(f"Bus PCIe : {g['pci_bus']}")
+            if g.get("source"):
+                tip_parts.append(f"Source : {g['source']}")
+            cb.set_tooltip_text("\n".join(tip_parts))
+            cb.connect("toggled", lambda *_: self._update_summary())
+            self._checks.append((gid, cb))
+            self._list_box.append(cb)
+        self._update_summary()
+
+    def _update_summary(self):
+        sel = [str(v) for v, cb in self._checks if cb.get_active()]
+        txt = format_gpu_selection_summary(self._items, sel, loading=self._loading, manual_text=self._entry.get_text())
+        self._menu_btn.set_label(txt)
+        if sel:
+            names = [cb.get_label() for v, cb in self._checks if cb.get_active()]
+            self._menu_btn.set_tooltip_text("GPU sélectionnés :\n" + "\n".join(names))
+        elif self._items:
+            self._menu_btn.set_tooltip_text(
+                "Tous les GPU détectés seront testés :\n" + "\n".join(g.get("label", "") for g in self._items)
+            )
+        else:
+            self._menu_btn.set_tooltip_text("Cliquer pour choisir les GPU ou rafraîchir la détection")
 
     def get_bench_value(self) -> str:
         if self._checks:
-            return ",".join(str(v) for v, cb in self._checks if cb.get_active())
+            chosen = [str(v) for v, cb in self._checks if cb.get_active()]
+            if chosen:
+                return ",".join(chosen)
         return ",".join(x.strip() for x in self._entry.get_text().split(",") if x.strip())
 
 
@@ -1043,12 +1185,24 @@ class BenchPage(Gtk.Box):
         grid.attach(exp, 0, r, 2, 1)
         return r + 1
 
+    _GPU_KIND_BY_BENCH = {
+        "gpu_burn": "nvidia",
+        "gpu_fryer": "nvidia",
+        "gpu_nvbandwidth": "nvidia",
+        "gpu_dcgm": "nvidia",
+        "gpu_vram_test": "nvidia",
+        "gpu_oclburn": "oclburn",
+        "gpu_clpeak": "clpeak",
+        "gpu_vkpeak": "vulkan",
+        "gpu_vram_bw": "all",
+    }
+
     def _gpu_target_rows(self, grid, r):
-        """Choix des GPU cibles (aucun coché = tous) ; retourne la ligne suivante. La liste arrive en arrière-plan
-        (GpuTargetChooser) : la construction de la fenêtre ne lance plus de nvidia-smi."""
-        w = GpuTargetChooser()
+        """Liste déroulante multi-sélection des GPU présents (détection en arrière-plan selon l'API du test)."""
+        kind = self._GPU_KIND_BY_BENCH.get(self.bench_def.get("id", ""), "all")
+        w = GpuTargetChooser(kind=kind)
         self._pw["target_gpus"] = w
-        self._row(grid, r, "GPU à tester (aucun coché = tous) :", w)
+        self._row(grid, r, "GPU à tester :", w)
         return r + 1
 
     def _entry(self, text):
@@ -1337,8 +1491,8 @@ class BenchPage(Gtk.Box):
             w_v = self._spin(5, 95, 5, 90)
             self._pw["vram_pct"] = w_v; self._row(grid, r, "VRAM testée (%) :", w_v); r += 1
             dd_m = self._dropdown_map([
-                ("Puissance constante (FP32 FMA pur vérifié — chauffe stable)", "power"),
-                ("Calcul + mémoire (100 % du GPU + VRAM)", "all"),
+                ("Puissance constante (TDP maximal stable : FP32 + INT32 + VRAM continu, vérifié)", "power"),
+                ("Calcul + mémoire (100 % du GPU + test complet VRAM)", "all"),
                 ("Calcul seul (entiers, FP32, FP16)", "compute"),
                 ("Mémoire seule (motifs sur la VRAM)", "memory"),
             ])
@@ -1348,9 +1502,10 @@ class BenchPage(Gtk.Box):
             self._pw["verification"] = dd_v
             self._row(grid, r, "Contrôle FP32 / FP16 :", dd_v); r += 1
             info = Gtk.Label()
-            info.set_markup('<span foreground="#6c7086" size="small">Burn OpenCL maison (Intel, AMD, NVIDIA) : chaque résultat est <b>vérifié</b> (erreurs comptées). '
-                            'Le mode <b>Puissance constante</b> maintient une charge FP32 FMA pure et plate au TDP (sans chute due à la concurrence VRAM sur Intel/AMD) ; '
-                            'le mode <b>Calcul + mémoire</b> teste aussi la VRAM en parallèle. Compilé automatiquement avec gcc.</span>')
+            info.set_markup('<span foreground="#6c7086" size="small">Burn OpenCL universel (Intel, AMD, NVIDIA — OpenCL 1.2+) : chaque résultat est <b>vérifié</b> (erreurs comptées), '
+                            'avec déduplication PCIe et workgroups adaptés à chaque GPU. Le mode <b>Puissance constante</b> combine FP32 FMA haute entropie, '
+                            'INT32 dual-issue et flux VRAM/L2 continu (3 lots en vol) pour tenir 100 % du TDP à plat et tester les températures ; '
+                            '<b>Calcul + mémoire</b> teste aussi jusqu’à 95 % de la VRAM. Compilé automatiquement avec gcc.</span>')
             info.set_halign(Gtk.Align.START); info.set_wrap(True)
             grid.attach(info, 0, r, 2, 1); r += 1
 

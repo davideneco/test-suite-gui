@@ -2,6 +2,18 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.31 — liste déroulante multi-GPU universelle &amp; burn OpenCL vérifié TDP maximal stable :</b> "
+    "(1) <b>Sélecteur multi-GPU déroulant (<tt>main.py</tt>, <tt>ui/sequence_page.py</tt>, <tt>core/bench_compute.py</tt>) :</b> "
+    "toutes les pages de benchmarks GPU et l’onglet <b>Séquence automatique</b> remplacent la saisie manuelle d’index par un menu "
+    "déroulant multi-sélection (<tt>Gtk.MenuButton</tt> + <tt>Gtk.Popover</tt>, compatible GTK 4.6+) détectant en arrière-plan "
+    "tous les GPU présents (NVIDIA, AMD, Intel, OpenCL, Vulkan — puces BMC ASPEED/Matrox exclues), avec résumé en direct, "
+    "<i>Tout cocher / Tous (auto) / Rafraîchir</i> et mappage PCIe exact. "
+    "(2) <b>Burn OpenCL universel &amp; chauffe TDP stable (<tt>third_party/benchsuite_oclburn/oclburn.c</tt>, <tt>core/bench_compute.py</tt>) :</b> "
+    "lecture dynamique de <tt>CL_DEVICE_EXTENSIONS</tt> (fin de la troncature à 4 Ko qui cassait <tt>fp16</tt> et l’adresse PCIe), "
+    "déduplication par bus PCIe quand plusieurs ICD exposent le même GPU (priorité au pilote constructeur devant Rusticl/Clover, option <tt>--no-dedup</tt>), "
+    "calcul explicite de la taille de workgroup (<tt>clGetKernelWorkGroupInfo</tt>) et compatibilité OpenCL 1.2+. "
+    "Le mode <b>Puissance constante</b> (<tt>-M power</tt>, désormais par défaut) combine FP32 FMA haute entropie, INT32 dual-issue "
+    "et flux continu VRAM/L2 vérifié sur une file à 3 lots en vol (<tt>INFLIGHT=3</tt>) pour tenir 100 % du TDP de façon plate et tester les températures.",
     "<b>Version 1.0.30 — démarrage GTK 4.0–4.8 (<tt>Gtk.SearchEntry</tt> sans <tt>set_placeholder_text</tt>) :</b> "
     "correction du crash au lancement (<tt>AttributeError: 'SearchEntry' object has no attribute 'set_placeholder_text'</tt>) "
     "sur les systèmes équipés de GTK &lt; 4.10 (comme Ubuntu 22.04 / GTK 4.6). "

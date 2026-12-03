@@ -447,39 +447,14 @@ class SequencePage(Gtk.Box):
             pass
         has_nvidia = False
         try:
-            if nvidia_smi_usable():
-                out = subprocess.run(["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
-                                     capture_output=True, text=True, timeout=6).stdout
-                for line in out.splitlines():
-                    idx, _, name = line.partition(",")
-                    if idx.strip().isdigit():
-                        has_nvidia = True
-                        gpus.append((idx.strip(), f"GPU {idx.strip()} — {name.strip()}", "nvidia"))
+            from core.bench_compute import discover_selectable_gpus
+            for g in discover_selectable_gpus("all"):
+                vnd = str(g.get("vendor") or "Autre").lower()
+                if vnd == "nvidia":
+                    has_nvidia = True
+                gpus.append((str(g["id"]), str(g["label"]), vnd))
         except Exception:
             pass
-        if not gpus:
-            # Détection best-effort des GPU Intel / AMD pour l'affichage et le choix de profil
-            try:
-                from core.intel_gpu import detect_intel_gpus
-                for i, ig in enumerate(detect_intel_gpus() or []):
-                    nm = ig.get("nom") or ig.get("modele") or f"Intel GPU {i}"
-                    gpus.append((str(i), f"GPU {i} — {nm} (Intel)", "intel"))
-            except Exception:
-                pass
-        if not gpus:
-            try:
-                out = subprocess.run(["lspci", "-nn"], capture_output=True, text=True, timeout=5).stdout
-                idx_other = 0
-                for line in out.splitlines():
-                    low = line.lower()
-                    if any(k in low for k in ("vga compatible", "3d controller", "display controller")):
-                        if any(bmc in low for bmc in ("aspeed", "matrox", "cirrus", "bochs")):
-                            continue
-                        desc = line.split(":", 2)[-1].strip()
-                        gpus.append((str(idx_other), f"GPU {idx_other} — {desc[:48]}", "other"))
-                        idx_other += 1
-            except Exception:
-                pass
         gpu_tools = cp.select_gpu_tools(has_nvidia=has_nvidia)
         GLib.idle_add(self._apply_hardware, disks, gpus, gpu_tools)
 
@@ -518,17 +493,61 @@ class SequencePage(Gtk.Box):
         self._gpu_checks = []
         if not gpus:
             self._gpu_box.append(Gtk.Label(label="aucun GPU dédié détecté"))
-        for idx, label, vendor in gpus:
-            if vendor == "nvidia":
+        else:
+            menu_btn = Gtk.MenuButton()
+            menu_btn.add_css_class("gpu-picker-btn")
+            menu_btn.set_size_request(280, -1)
+            menu_btn.set_hexpand(True)
+            pop = Gtk.Popover()
+            pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for m in ("top", "bottom", "start", "end"):
+                getattr(pbox, f"set_margin_{m}")(10)
+            pbox.set_size_request(340, -1)
+
+            def _refresh_gpu_btn_lbl(*_):
+                sel = [c._gpu_index for c in self._gpu_checks if c.get_active()]
+                if not sel:
+                    if len(gpus) == 1:
+                        lbl0 = gpus[0][1]
+                        menu_btn.set_label((lbl0[:42] + "…") if len(lbl0) > 45 else lbl0)
+                    else:
+                        menu_btn.set_label(f"Tous les GPU ({len(gpus)})")
+                elif len(sel) == len(gpus) and len(gpus) > 1:
+                    menu_btn.set_label(f"Tous les GPU ({len(gpus)} / {len(gpus)})")
+                elif len(sel) == 1:
+                    hit = next((lb for ix, lb, _v in gpus if ix == sel[0]), f"GPU {sel[0]}")
+                    menu_btn.set_label((hit[:42] + "…") if len(hit) > 45 else hit)
+                else:
+                    pv = ", ".join(f"GPU {i}" for i in sel[:4]) + ("…" if len(sel) > 4 else "")
+                    menu_btn.set_label(f"{len(sel)} / {len(gpus)} GPU : {pv}")
+                self._update_summary()
+
+            bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            b_all = Gtk.Button(label="Tout cocher"); b_all.add_css_class("flat")
+            b_all.connect("clicked", lambda *_: [c.set_active(True) for c in self._gpu_checks])
+            b_auto = Gtk.Button(label="Tous (auto)"); b_auto.add_css_class("flat")
+            b_auto.connect("clicked", lambda *_: [c.set_active(False) for c in self._gpu_checks])
+            bar.append(b_all); bar.append(b_auto)
+            pbox.append(bar)
+
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.set_propagate_natural_height(True)
+            sc.set_max_content_height(240)
+            lbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            for idx, label, vendor in gpus:
                 chk = Gtk.CheckButton(label=label)
                 chk._gpu_index = idx
-                chk.connect("toggled", lambda *_: self._update_summary())
+                chk._gpu_vendor = vendor
+                chk.connect("toggled", _refresh_gpu_btn_lbl)
                 self._gpu_checks.append(chk)
-                self._gpu_box.append(chk)
-            else:
-                info_lbl = Gtk.Label(label=f"• {label}")
-                info_lbl.set_halign(Gtk.Align.START)
-                self._gpu_box.append(info_lbl)
+                lbox.append(chk)
+            sc.set_child(lbox)
+            pbox.append(sc)
+            pop.set_child(pbox)
+            menu_btn.set_popover(pop)
+            self._gpu_box.append(menu_btn)
+            _refresh_gpu_btn_lbl()
 
         # Si aucun test n'est encore dans la séquence, pré-sélectionner le profil le plus adapté au matériel détecté
         if not any(b.get("items") for b in self.blocks) and not self._active_profile_id:
