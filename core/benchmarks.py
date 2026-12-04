@@ -284,6 +284,8 @@ def bench_cpu_stress(
         _log_window_wait(stop_event, LOG_POST_SECONDS)
         stop_event.set()
         poll_thread.join(timeout=3)
+    if not stop_state["timeout"] and kill_event and kill_event.is_set():
+        stop_state["killed"] = True
 
     dur = time.time() - t0
     combined = "".join(lines)
@@ -473,6 +475,8 @@ def bench_stress_profile(
                 os.killpg(proc.pid, signal.SIGKILL)
             except Exception:
                 proc.kill()
+    if not timed_out and kill_event and kill_event.is_set():
+        killed = True
 
     _drop_empty_series(series)
     dur     = time.time() - t0

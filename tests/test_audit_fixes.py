@@ -279,6 +279,89 @@ class TestExportsCliAndViewerFixes(unittest.TestCase):
         # Vérifier qu'aucun Gtk.SearchEntry dans main.py ou ui/*.py n'appelle .set_placeholder_text()
         self.assertNotIn("search.set_placeholder_text(", src)
 
+    def test_stress_stopped_never_shows_error_and_kill_event_race_handled(self):
+        """Arrêter un test CPU (StressPage + bench_stress_profile) doit afficher STOP/Arrêté et jamais ERR."""
+        import ast
+        import io
+        import threading
+        import xml.etree.ElementTree as ET
+        from core import benchmarks
+        from core.benchmarks import BenchmarkResult
+
+        # 1) Vérifier format_stress_status extrait de ui/stress_page.py sans exiger GTK
+        src = Path(ROOT, "ui/stress_page.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="ui/stress_page.py")
+        fn_node = next(
+            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "format_stress_status"),
+            None,
+        )
+        self.assertIsNotNone(fn_node, "format_stress_status manquant dans ui/stress_page.py")
+        import html as _html
+        ns = {"html": _html, "BenchmarkResult": BenchmarkResult}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "ui/stress_page.py", "exec"), ns)
+        fmt = ns["format_stress_status"]
+
+        res_stopped_no_score = BenchmarkResult("CPU — Test rapide (2 min)", "CPU + RAM", None, "bogo-ops/s", 5.0, "", status="stopped")
+        sc, un, frac, prog, wst = fmt(res_stopped_no_score)
+        self.assertIn("STOP", sc)
+        self.assertNotIn("ERR", sc)
+        self.assertIn("Arrêté", prog)
+        self.assertNotEqual(prog, "Erreur")
+        self.assertIn("#f9e2af", sc)
+        ET.fromstring(f"<r>{sc}{un}</r>")
+
+        res_stopped_score = BenchmarkResult("CPU — Test rapide (2 min)", "CPU + RAM", 1234.5, "bogo-ops/s", 5.0, "", status="stopped")
+        sc2, un2, frac2, prog2, _ = fmt(res_stopped_score)
+        self.assertIn("1234.5", sc2)
+        self.assertIn("arrêté avant la fin", un2)
+        self.assertEqual(prog2, "Arrêté par l’utilisateur")
+        ET.fromstring(f"<r>{sc2}{un2}</r>")
+
+        sc_sk, un_sk, _, prog_sk, _ = fmt(BenchmarkResult("CPU", "CPU + RAM", None, "bogo-ops/s", 0.0, "", status="skipped"))
+        self.assertIn("N/D", sc_sk)
+        self.assertEqual(prog_sk, "Ignoré")
+        ET.fromstring(f"<r>{sc_sk}{un_sk}</r>")
+
+        sc_er, un_er, _, prog_er, _ = fmt(BenchmarkResult("CPU", "CPU + RAM", None, "bogo-ops/s", 0.0, "", status="error"))
+        self.assertIn("ERR", sc_er)
+        self.assertEqual(prog_er, "Erreur")
+        ET.fromstring(f"<r>{sc_er}{un_er}</r>")
+
+        # 2) Vérifier que bench_stress_profile et bench_cpu_stress renvoient status="stopped" même si proc termine avant poll()
+        class FakeProc:
+            def __init__(self):
+                self.pid = 999999
+                self.returncode = -15
+                self.stdout = io.StringIO("")
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                pass
+
+        kill_ev = threading.Event()
+        kill_ev.set()
+        with mock.patch.dict(os.environ, {"BENCHSUITE_NO_FAULT_WATCH": "1"}), \
+             mock.patch.object(benchmarks, "tool_exists", return_value=True), \
+             mock.patch.object(benchmarks, "_poll_cpu_sensors", lambda *a, **k: None), \
+             mock.patch.object(benchmarks, "_log_window_wait", lambda *a, **k: None), \
+             mock.patch.object(benchmarks, "get_system_info", return_value={}), \
+             mock.patch.object(benchmarks, "_freq_diagnostic", return_value={}), \
+             mock.patch.object(benchmarks.subprocess, "Popen", side_effect=lambda *a, **k: FakeProc()):
+            r1 = benchmarks.bench_stress_profile(
+                cpu_workers=4, time_s=120, profile_name="CPU — Test rapide (2 min)", kill_event=kill_ev
+            )
+            self.assertEqual(r1.status, "stopped")
+            self.assertIn("arrêté avant la fin", r1.notes)
+
+            r2 = benchmarks.bench_cpu_stress(threads=4, time_s=120, kill_event=kill_ev)
+            self.assertEqual(r2.status, "stopped")
+            self.assertIn("arrêté avant la fin", r2.notes)
+
 
 if __name__ == "__main__":
     unittest.main()

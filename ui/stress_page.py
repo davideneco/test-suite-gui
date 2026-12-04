@@ -5,7 +5,7 @@ stress_page.py — Page stress-ng avec profils adaptatifs
 - Création / suppression de profils utilisateur
 """
 
-import os, threading, uuid
+import html, os, threading, uuid
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -19,6 +19,46 @@ from core.benchmarks import bench_stress_profile, BenchmarkResult, tool_exists
 from exporters.export import export_all, save_to_history
 
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
+
+
+def format_stress_status(result: BenchmarkResult) -> tuple:
+    """Retourne `(score_markup, unit_markup, progress_fraction, progress_text, win_status)` selon `result.status`.
+
+    Un test arrêté volontairement (`status == "stopped"`) n'est jamais affiché comme une erreur :
+    il apparaît en jaune (`STOP` ou le score partiel) avec l'indication « Arrêté par l'utilisateur ».
+    """
+    esc = html.escape
+    unit_s = esc(str(getattr(result, "unit", "") or ""))
+    name_s = str(getattr(result, "name", "") or "CPU / RAM")
+    if result.status == "ok":
+        if result.score is not None:
+            sc = f'<span foreground="#f97316" weight="ultrabold">{result.score:.1f}</span>'
+        else:
+            sc = '<span foreground="#a6e3a1" size="xx-large">OK</span>'
+        return sc, f'<span foreground="#6c7086">{unit_s}</span>', 1.0, "Terminé", f"Stress terminé : {name_s}"
+    if result.status == "stopped":
+        if result.score is not None:
+            sc = f'<span foreground="#f9e2af" weight="ultrabold">{result.score:.1f}</span>'
+            un = f'<span foreground="#f9e2af">{unit_s} — arrêté avant la fin</span>'
+        else:
+            sc = '<span foreground="#f9e2af" size="xx-large">STOP</span>'
+            un = '<span foreground="#f9e2af">Arrêté par l’utilisateur</span>'
+        return sc, un, 0.0, "Arrêté par l’utilisateur", f"Test CPU/RAM arrêté : {name_s}"
+    if result.status == "skipped":
+        return (
+            '<span foreground="#f9e2af" size="xx-large">N/D</span>',
+            '<span foreground="#f9e2af">Outil non installé</span>',
+            0.0,
+            "Ignoré",
+            f"Test CPU/RAM ignoré : {name_s}",
+        )
+    return (
+        '<span foreground="#f38ba8" size="xx-large">ERR</span>',
+        '<span foreground="#f38ba8">Erreur</span>',
+        0.0,
+        "Erreur",
+        f"Erreur stress : {name_s}",
+    )
 
 CAT_COLORS = {
     "CPU":      "#f97316",
@@ -916,9 +956,12 @@ class StressPage(Gtk.Box):
         self.worker.start()
 
     def _on_stop(self, _):
-        if self.worker: self.worker.stop()
+        if self.worker:
+            self.worker.stop()
         self._btn_stop.set_sensitive(False)
-        self._progress.set_text("Arrêté")
+        self._progress.set_text("Arrêt en cours…")
+        if hasattr(self, "win"):
+            self.win._set_status("Arrêt du test CPU/RAM en cours…")
 
     def _on_progress(self, pct, msg):
         self._progress.set_fraction(pct / 100)
@@ -934,17 +977,11 @@ class StressPage(Gtk.Box):
         self._btn_run.set_sensitive(tool_exists("stress-ng"))
         self._btn_stop.set_sensitive(False)
 
-        if result.status == "ok":
-            if result.score is not None:
-                self._score_val.set_markup(
-                    f'<span foreground="#f97316" weight="ultrabold">{result.score:.1f}</span>')
-            else:
-                self._score_val.set_markup('<span foreground="#a6e3a1" size="xx-large">OK</span>')
-            self._score_unit.set_markup(f'<span foreground="#6c7086">{GLib.markup_escape_text(str(result.unit))}</span>')
-            self._progress.set_fraction(1.0); self._progress.set_text("Terminé")
-        else:
-            self._score_val.set_markup('<span foreground="#f38ba8" size="xx-large">ERR</span>')
-            self._progress.set_text("Erreur")
+        sc_mk, un_mk, frac, prog_txt, win_status = format_stress_status(result)
+        self._score_val.set_markup(sc_mk)
+        self._score_unit.set_markup(un_mk)
+        self._progress.set_fraction(frac)
+        self._progress.set_text(prog_txt)
 
         self._populate_metrics(result)
         self._log_buf.set_text(result.raw_output[:8000] if result.raw_output else "")
@@ -952,6 +989,7 @@ class StressPage(Gtk.Box):
 
         save_to_history([result])
         if hasattr(self, 'win'):
+            self.win._set_status(win_status)
             self.win._on_bench_result(result)
         return False
 

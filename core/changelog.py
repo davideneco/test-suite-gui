@@ -2,6 +2,12 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.32 — arrêt volontaire d’un test CPU/RAM affiché comme arrêté (et non plus en erreur) :</b> "
+    "dans la page <b>CPU + RAM</b> (<tt>ui/stress_page.py</tt>), <tt>StressPage._on_done()</tt> ne distinguait que "
+    "<tt>status == \"ok\"</tt> et basculait tout autre statut (<tt>stopped</tt>, <tt>skipped</tt>) sur l’affichage rouge <b>ERR / Erreur</b>. "
+    "Désormais, un test CPU arrêté avant la fin affiche en jaune <b>STOP</b> (ou le score partiel mesuré) et « Arrêté par l’utilisateur », "
+    "et la détection de <tt>kill_event</tt> dans <tt>core/benchmarks.py</tt> (<tt>bench_stress_profile</tt>, <tt>bench_cpu_stress</tt>) "
+    "couvre aussi le cas où <tt>stress-ng</tt> se termine juste au moment du clic sur Stop.",
     "<b>Version 1.0.31 — liste déroulante multi-GPU universelle &amp; burn OpenCL vérifié TDP maximal stable :</b> "
     "(1) <b>Sélecteur multi-GPU déroulant (<tt>main.py</tt>, <tt>ui/sequence_page.py</tt>, <tt>core/bench_compute.py</tt>) :</b> "
     "toutes les pages de benchmarks GPU et l’onglet <b>Séquence automatique</b> remplacent la saisie manuelle d’index par un menu "
