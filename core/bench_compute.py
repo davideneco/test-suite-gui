@@ -108,12 +108,14 @@ def bench_ram_stream(
     ntimes: int = 20,
     cb: ProgressCb = None,
     kill_event: "threading.Event | None" = None,
+    series_cb: SeriesCb = None,
 ) -> BenchmarkResult:
     """Bande passante mémoire (STREAM, McCalpin) : Copy / Scale / Add / Triad en GB/s.
 
     threads=0 → cœurs physiques ; array_mb=0 → taille automatique (≥ 4× le cache L3 total).
     Compile `third_party/stream/stream.c` avec gcc au premier lancement (cache ~/.cache/benchsuite).
     """
+    from core.bench_sensors import _poll_cpu_sensors
     t0 = time.time()
     elements = _stream_array_elements(array_mb)
     if cb: cb(5, f"Préparation de STREAM ({elements * 8 // (1 << 20)} Mo par tableau)…")
@@ -128,6 +130,25 @@ def bench_ram_stream(
     env = os.environ.copy()
     env.update({"OMP_NUM_THREADS": str(nthreads), "OMP_PROC_BIND": "spread", "OMP_PLACES": "cores"})
     cmd_str = f"OMP_NUM_THREADS={nthreads} OMP_PROC_BIND=spread OMP_PLACES=cores {binary}"
+
+    series: dict = {"t": [], "temp": [], "freq": [], "cpu_pct": [], "power": []}
+    stop_event = threading.Event()
+    poll = threading.Thread(target=_poll_cpu_sensors, args=(series, stop_event, t0, series_cb), daemon=True)
+    poll.start()
+
+    def _attach_stream_series(m: dict) -> None:
+        if series.get("t"):
+            m["series"] = {k: v for k, v in series.items() if v}
+            m["series_t"] = series["t"]
+        if series.get("temp"):
+            m["temp_max_c"] = max(series["temp"])
+            m["temp_moy_c"] = round(sum(series["temp"]) / len(series["temp"]), 1)
+        if series.get("freq"):
+            m["freq_max_mhz"] = max(series["freq"])
+        pw = [v for v in series.get("power", []) if v > 0]
+        if pw:
+            m["power_max_w"] = round(max(pw), 1)
+
     if cb: cb(20, f"STREAM sur {nthreads} thread(s)…")
     try:
         proc = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -144,8 +165,14 @@ def bench_ram_stream(
                     break
         rc = proc.returncode
     except Exception as e:
+        stop_event.set()
+        poll.join(timeout=2.0)
+        err_m = {"erreur": str(e), "command": cmd_str, "threads": nthreads, "array_mb": elements * 8 // (1 << 20)}
+        _attach_stream_series(err_m)
         return BenchmarkResult("RAM — Bande passante (STREAM)", "CPU + RAM", None, "GB/s", time.time() - t0, str(e),
-                               status="error", metrics={"erreur": str(e)}, command=cmd_str)
+                               status="error", metrics=err_m, system_info=get_system_info(), command=cmd_str)
+    stop_event.set()
+    poll.join(timeout=2.0)
     rates = {}
     for m in re.finditer(r"^(Copy|Scale|Add|Triad):\s+([0-9.]+)", out, re.M):
         rates[m.group(1).lower()] = round(float(m.group(2)) / 1000.0, 2)     # MB/s → GB/s
@@ -158,6 +185,7 @@ def bench_ram_stream(
         metrics["threads_counted"] = int(mt.group(1))
     for k, v in rates.items():
         metrics[f"{k}_gbs"] = v
+    _attach_stream_series(metrics)
     score = rates.get("triad")
     status = "ok" if (score and valid and rc == 0) else ("stopped" if (kill_event and kill_event.is_set()) else "error")
     notes = ("Exécution basée sur le code STREAM (John D. McCalpin), non certifiée selon les Run Rules : "
@@ -619,8 +647,12 @@ def bench_gpu_dcgm(
                 out, err, killed, timed_out = run_once(cmd)
     except Exception as exc:
         stop_event.set(); poll.join(timeout=2.0)
+        err_metrics: dict = {"dcgm_level": level, "command": cmd_str, "erreur": str(exc)}
+        _add_gpu_series_metrics(err_metrics, series)
+        err_metrics["series"] = series
         return BenchmarkResult(name, "GPU", None, "% OK", time.time() - t0, str(exc), status="error",
-                               metrics={"erreur": str(exc)}, command=cmd_str)
+                               metrics=err_metrics, system_info=get_system_info(),
+                               notes=str(exc)[:300], command=cmd_str)
     stop_event.set(); poll.join(timeout=3.0)
     dur = time.time() - t0
     parsed = parse_dcgm_json(out)
@@ -1611,15 +1643,17 @@ def bench_gpu_oclburn(
         pre = f"oclburn_dev{dv}_"
         kv = results.get(dv)
         last = (stats.get(dv) or [{}])[-1]
-        src = kv if kv else last                      # test interrompu : dernier relevé cumulatif (STAT) faute de bilan (RESULT)
-        if kv:
-            metrics[pre + "name"] = kv.get("name", "")
+        src = kv if kv else last                      # test interrompu ou en erreur : dernier relevé cumulatif (STAT) faute de bilan (RESULT)
+        if src:
+            if src.get("name"):
+                metrics[pre + "name"] = src.get("name", "")
             for k in ("fp32_gflops", "fp16_gflops", "giops", "mem_gbs"):
-                if fnum(kv, k) > 0:
-                    metrics[pre + k] = round(fnum(kv, k), 1)
-            metrics[pre + "mem_tested_gb"] = round(fnum(kv, "mem_tested_mb") / 1024.0, 1)
-            if fnum(kv, "fp32_gflops") > 0:
-                fp32.append(fnum(kv, "fp32_gflops"))
+                if fnum(src, k) > 0:
+                    metrics[pre + k] = round(fnum(src, k), 1)
+            if fnum(src, "mem_tested_mb") > 0:
+                metrics[pre + "mem_tested_gb"] = round(fnum(src, "mem_tested_mb") / 1024.0, 1)
+            if fnum(src, "fp32_gflops") > 0:
+                fp32.append(fnum(src, "fp32_gflops"))
         ce, me = int(fnum(src, "compute_errors")), int(fnum(src, "memory_errors"))
         metrics[pre + "compute_errors"] = ce
         metrics[pre + "memory_errors"] = me

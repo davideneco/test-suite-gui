@@ -304,16 +304,97 @@ def run_step(step: Dict, cb: Optional[Callable] = None, series_cb: Optional[Call
     return res
 
 
+def _captured_points_to_series(points: List[Dict]) -> Dict[str, List]:
+    """Reconstruit un dict de séries temporelles exploitable par HTML/PDF depuis une liste de points `series_cb`."""
+    if not points:
+        return {}
+    t_vals: List[float] = []
+    keys: List[str] = []
+    seen = set()
+    for pt in points:
+        if not isinstance(pt, dict):
+            continue
+        for k, v in pt.items():
+            if k in ("t", "_src") or k.startswith("_") or k in seen:
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                seen.add(k)
+                keys.append(k)
+    if not keys:
+        return {}
+    out: Dict[str, List] = {"t": []}
+    for k in keys:
+        out[k] = []
+    for idx, pt in enumerate(points):
+        if not isinstance(pt, dict):
+            continue
+        tv = pt.get("t")
+        try:
+            t_vals.append(round(float(tv), 2) if tv is not None else float(idx))
+        except (TypeError, ValueError):
+            t_vals.append(float(idx))
+        for k in keys:
+            v = pt.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[k].append(round(float(v), 2))
+            else:
+                out[k].append(None)
+    out["t"] = t_vals
+    # Supprime les clés intégralement vides
+    for k in list(out.keys()):
+        if k != "t" and not any(v is not None for v in out[k]):
+            out.pop(k, None)
+    return out if len(out) > 1 else {}
+
+
+def _step_fallback_category(step: Dict, defaults: Dict) -> str:
+    """Déduit une catégorie lisible pour une étape même si son exécution échoue en exception."""
+    if "stress" in step:
+        return "CPU + RAM"
+    if "fio" in step:
+        path = str(step.get("path") or defaults.get("fio_path") or "")
+        media = _infer_storage_media(path, str(step.get("media") or ""), str(step.get("fio") or ""))
+        return "Stockage SSD" if media == "SSD" else ("Stockage HDD" if media == "HDD" else "Stockage")
+    if "bench" in step:
+        try:
+            from core.benchmarks import CATALOG
+            item = next((b for b in CATALOG if b["id"] == step["bench"]), None)
+            if item:
+                return str(item.get("category") or "Autre")
+        except Exception:
+            pass
+    return "Autre"
+
+
 def _run_step_inner(step: Dict, cb: Optional[Callable] = None, series_cb: Optional[Callable] = None,
                     kill_event: Optional[threading.Event] = None, defaults: Optional[Dict] = None) -> BenchmarkResult:
     defaults = defaults or {}
     kill_event = kill_event or threading.Event()
     t0 = time.time()
     label = step_label(step)
-    if series_cb:       # chaque point de télémétrie est étiqueté avec le type de test émetteur (clé `_src`)
-        src = "fio" if "fio" in step else ("stress" if "stress" in step else str(step.get("bench", "")))
-        _raw_series_cb = series_cb
-        series_cb = lambda pt, _s=src: _raw_series_cb({**pt, "_src": _s})
+    src = "fio" if "fio" in step else ("stress" if "stress" in step else str(step.get("bench", "")))
+    captured_pts: List[Dict] = []
+    cap_lock = threading.Lock()
+    _raw_series_cb = series_cb
+
+    def _wrapped_series_cb(pt: Dict):
+        if isinstance(pt, dict):
+            with cap_lock:
+                if len(captured_pts) < 20000:
+                    captured_pts.append(dict(pt))
+        if _raw_series_cb:
+            _raw_series_cb({**pt, "_src": src} if isinstance(pt, dict) else pt)
+
+    def _attach_captured_if_missing(br: BenchmarkResult) -> BenchmarkResult:
+        with cap_lock:
+            pts = list(captured_pts)
+        if pts and not (isinstance(br.metrics.get("series"), dict) and br.metrics["series"].get("t")) and not br.metrics.get("series_t"):
+            ser = _captured_points_to_series(pts)
+            if ser:
+                br.metrics["series"] = ser
+                br.metrics["series_t"] = ser["t"]
+        return br
+
     try:
         if "bench" in step:
             from core.benchmarks import CATALOG
@@ -326,9 +407,9 @@ def _run_step_inner(step: Dict, cb: Optional[Callable] = None, series_cb: Option
             if "cb" in sig:
                 params["cb"] = cb
             if "series_cb" in sig:
-                params["series_cb"] = series_cb
+                params["series_cb"] = _wrapped_series_cb
             if "on_series_cb" in sig:
-                params["on_series_cb"] = series_cb
+                params["on_series_cb"] = _wrapped_series_cb
             if "kill_event" in sig:
                 params["kill_event"] = kill_event
             if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.values()):
@@ -345,6 +426,7 @@ def _run_step_inner(step: Dict, cb: Optional[Callable] = None, series_cb: Option
                         res.metrics[pk] = pv
                 if not getattr(res, "command", "") and res.metrics.get("command"):
                     res.command = str(res.metrics["command"])
+                _attach_captured_if_missing(res)
             return res
 
         if "stress" in step:
@@ -357,7 +439,9 @@ def _run_step_inner(step: Dict, cb: Optional[Callable] = None, series_cb: Option
                 params["time_s"] = int(step["time_s"])
             params["profile_name"] = prof["name"]
             params["profile_id"] = prof.get("id", step["stress"])
-            return bench_stress_profile(cb=cb, series_cb=series_cb, kill_event=kill_event, **params)
+            return _attach_captured_if_missing(
+                bench_stress_profile(cb=cb, series_cb=_wrapped_series_cb, kill_event=kill_event, **params)
+            )
 
         if "fio" in step:
             from core.fio_profiles import get_profile
@@ -370,7 +454,7 @@ def _run_step_inner(step: Dict, cb: Optional[Callable] = None, series_cb: Option
             name = f"fio — {prof['name']}"
             if prof.get("is_suite"):
                 rd = run_fio_suite(prof.get("suite_tests", []), path=path, cb=cb, stop_flag_fn=stop,
-                                   raw_device=raw, on_series=series_cb, suite_name=prof.get("name", ""))
+                                   raw_device=raw, on_series=_wrapped_series_cb, suite_name=prof.get("name", ""))
             else:
                 params = dict(prof.get("params", {}))
                 params.update(step.get("params", {}))
@@ -380,16 +464,29 @@ def _run_step_inner(step: Dict, cb: Optional[Callable] = None, series_cb: Option
                 params["raw_device"] = raw
                 if raw:
                     params["direct"] = True
-                rd = run_fio_from_params(cb=cb, stop_flag_fn=stop, on_series=series_cb, **params)
+                rd = run_fio_from_params(cb=cb, stop_flag_fn=stop, on_series=_wrapped_series_cb, **params)
             br = _fio_result(name, rd, t0, path, media=str(step.get("media") or ""), profile_id=str(step["fio"]))
             br.metrics["profile_id"] = step["fio"]      # permet aux règles du verdict de reconnaître le profil (ex. OCP)
-            return br
+            return _attach_captured_if_missing(br)
 
         return BenchmarkResult(label, "Autre", None, "", 0, "", status="error",
                                metrics={"erreur": "type d'étape inconnu"})
-    except Exception as exc:     # best-effort : une étape qui plante ne doit jamais arrêter la campagne
-        return BenchmarkResult(label, "Autre", None, "", time.time() - t0, str(exc), status="error",
-                               metrics={"erreur": f"{type(exc).__name__}: {exc}"}, notes=str(exc)[:300])
+    except Exception as exc:     # best-effort : une étape qui plante ne doit jamais arrêter la campagne ni perdre ses séries
+        err_metrics: Dict = {"erreur": f"{type(exc).__name__}: {exc}"}
+        with cap_lock:
+            pts = list(captured_pts)
+        ser = _captured_points_to_series(pts)
+        if ser:
+            err_metrics["series"] = ser
+            err_metrics["series_t"] = ser["t"]
+        sysinfo = {}
+        try:
+            from core.bench_utils import get_system_info
+            sysinfo = get_system_info()
+        except Exception:
+            pass
+        return BenchmarkResult(label, _step_fallback_category(step, defaults), None, "", time.time() - t0, str(exc),
+                               status="error", metrics=err_metrics, system_info=sysinfo, notes=str(exc)[:300])
 
 
 def run_parallel(step: Dict, cb: Optional[Callable] = None, series_cb: Optional[Callable] = None,

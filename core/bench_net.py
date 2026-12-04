@@ -59,6 +59,29 @@ def _iperf3_common_metrics(data: dict, udp: bool = False) -> tuple[dict, float |
                 metrics[dst] = round(float(cpu[src]), 2)
         score = metrics.get("debit_Mbit_s")
         unit = "Mbit/s"
+    intervals = data.get("intervals") or []
+    t_pts, bw_pts = [], []
+    for idx, iv in enumerate(intervals):
+        sm = iv.get("sum") if isinstance(iv, dict) else None
+        if not isinstance(sm, dict):
+            continue
+        bps = sm.get("bits_per_second")
+        if bps is None:
+            continue
+        t_val = sm.get("end", idx + 1)
+        try:
+            t_pts.append(round(float(t_val), 2))
+            bw_pts.append(round(float(bps) / 1e6, 2))
+        except (TypeError, ValueError):
+            continue
+    if t_pts and bw_pts:
+        metrics["series"] = {"t": t_pts, "net_mbps": bw_pts}
+        metrics["series_t"] = t_pts
+        metrics["intervals_count"] = len(bw_pts)
+        if score is None:
+            avg_bw = round(sum(bw_pts) / len(bw_pts), 2)
+            metrics["debit_Mbit_s"] = avg_bw
+            score = avg_bw
     return metrics, score, unit
 
 
@@ -205,9 +228,23 @@ def _bench_net_iperf(udp: bool, host, port, time_s, parallel, reverse, bandwidth
     rc, out, err, killed = _iperf3_run(cmd, time_s, kill_event)
     dur = time.time() - t0
     raw = out or err
+    partial_score, partial_unit = None, "Mbit/s"
+    if out and "{" in out:
+        try:
+            j_start = out.find("{")
+            j_end = out.rfind("}")
+            parsed_part, sc_part, u_part = _iperf3_common_metrics(
+                json.loads(out[j_start:j_end + 1] if j_end > j_start else out),
+                udp=udp,
+            )
+            metrics.update(parsed_part)
+            partial_score, partial_unit = sc_part, u_part
+        except Exception:
+            pass
     if killed:
-        return BenchmarkResult(name, "Réseau", None, "Mbit/s", dur, raw, status="stopped",
-                               notes="arrêté avant la fin", metrics=metrics, command=metrics["command"])
+        return BenchmarkResult(name, "Réseau", partial_score, partial_unit, dur, raw, status="stopped",
+                               notes="arrêté avant la fin", metrics=metrics,
+                               system_info=get_system_info(), command=metrics["command"])
     if rc != 0:
         msg = _iperf3_error_text(out, err)
         metrics["erreur"] = msg
@@ -215,8 +252,9 @@ def _bench_net_iperf(udp: bool, host, port, time_s, parallel, reverse, bandwidth
         if hint:
             metrics["piste"] = hint
         if cb: cb(100, "Erreur iperf3")
-        return BenchmarkResult(name, "Réseau", None, "Mbit/s", dur, raw, status="error", notes=(hint or msg)[:200],
-                               metrics=metrics, command=metrics["command"])
+        return BenchmarkResult(name, "Réseau", partial_score, partial_unit, dur, raw, status="error",
+                               notes=(hint or msg)[:200], metrics=metrics,
+                               system_info=get_system_info(), command=metrics["command"])
     try:
         parsed, score, unit = _iperf3_common_metrics(json.loads(out), udp=udp)
         metrics.update(parsed)
@@ -226,7 +264,7 @@ def _bench_net_iperf(udp: bool, host, port, time_s, parallel, reverse, bandwidth
             metrics["boucle_locale"] = True
             metrics["avertissement"] = loop
     except Exception as e:
-        score, unit, status = None, "Mbit/s", "error"
+        score, unit, status = partial_score, partial_unit, "error"
         metrics["erreur"] = f"JSON iperf3 invalide : {e}"
     if cb: cb(100, "Terminé")
     return BenchmarkResult(name, "Réseau", score, unit, dur, raw, status=status, metrics=metrics,

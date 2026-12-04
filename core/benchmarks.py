@@ -668,57 +668,90 @@ def bench_storage_fio(
     try: os.remove(test_file)
     except Exception: pass
     dur = time.time() - t0
-    if rc != 0:
-        return BenchmarkResult("Stockage fio", "Stockage", None, "MiB/s", dur, err, status="stopped" if stopped else "error", command=cmd_str, metrics={"command": cmd_str, "rw_mode": rw_mode, "bs": bs, "size_mb": size_mb, "runtime_s": runtime_s, "iodepth": iodepth, "io_engine": io_engine})
-    try:
-        data = json.loads(out)
-        job = data["jobs"][0]
-        r_bytes = job["read"].get("bw_bytes", job["read"].get("bw", 0) * 1024)
-        w_bytes = job["write"].get("bw_bytes", job["write"].get("bw", 0) * 1024)
-        r_bw   = r_bytes / 1048576.0
-        w_bw   = w_bytes / 1048576.0
-        r_iops = job["read"]["iops"]
-        w_iops = job["write"]["iops"]
-        # Score selon mode
-        if "read" in rw_mode and "write" not in rw_mode:
-            score = r_bw
-        elif "write" in rw_mode and "read" not in rw_mode:
-            score = w_bw
-        else:
-            score = (r_bw + w_bw) / 2
-        metrics = {
-            "command":      cmd_str,
-            "rw_mode":      rw_mode,
-            "block_size":   bs,
-            "bs":           bs,
-            "size_mb":      size_mb,
-            "runtime_s":    runtime_s,
-            "iodepth":      iodepth,
-            "numjobs":      numjobs,
-            "io_engine":    io_engine,
-            "direct":       direct,
-            "read_MiB_s":   round(r_bw, 2),
-            "write_MiB_s":  round(w_bw, 2),
-            "read_iops":    round(r_iops, 0),
-            "write_iops":   round(w_iops, 0),
-            "read_lat_ms":  round(job["read"]["lat_ns"]["mean"] / 1e6, 3),
-            "write_lat_ms": round(job["write"]["lat_ns"]["mean"] / 1e6, 3),
+    base_metrics = {
+        "command":      cmd_str,
+        "rw_mode":      rw_mode,
+        "block_size":   bs,
+        "bs":           bs,
+        "size_mb":      size_mb,
+        "runtime_s":    runtime_s,
+        "iodepth":      iodepth,
+        "numjobs":      numjobs,
+        "io_engine":    io_engine,
+        "direct":       direct,
+    }
+    if series and series.get("t"):
+        base_metrics["series"] = {
+            "t": series.get("t", []),
+            "disk_temp": series.get("temp", []),
+            "disk_power": series.get("power", []),
         }
-        if series and series.get("t"):
-            metrics["series"] = {
-                "t": series.get("t", []),
-                "disk_temp": series.get("temp", []),
-                "disk_power": series.get("power", []),
-            }
-            metrics["series_t"] = series.get("t", [])
-            metrics["series_temp"] = series.get("temp", [])
-            metrics["series_power"] = series.get("power", [])
-        if cb: cb(100, "Termine")
-        return BenchmarkResult("Stockage fio", "Stockage", round(score, 2), "MiB/s",
-                               dur, out, metrics=metrics, system_info=get_system_info(), command=cmd_str)
-    except Exception as e:
-        return BenchmarkResult("Stockage fio", "Stockage", None, "MiB/s",
-                               dur, out + str(e), status="error")
+        base_metrics["series_t"] = series.get("t", [])
+        base_metrics["series_temp"] = series.get("temp", [])
+        base_metrics["series_power"] = series.get("power", [])
+        temps = [v for v in series.get("temp", []) if isinstance(v, (int, float)) and v > 0]
+        if temps:
+            base_metrics["disk_temp_max_c"] = round(max(temps), 1)
+            base_metrics["disk_temp_moy_c"] = round(sum(temps) / len(temps), 1)
+
+    parsed_score = None
+    parse_err = None
+    if out and "{" in out:
+        try:
+            j_start = out.find("{")
+            j_end = out.rfind("}")
+            data = json.loads(out[j_start:j_end + 1] if j_end > j_start else out)
+            job = data["jobs"][0]
+            r_bytes = job["read"].get("bw_bytes", job["read"].get("bw", 0) * 1024)
+            w_bytes = job["write"].get("bw_bytes", job["write"].get("bw", 0) * 1024)
+            r_bw   = r_bytes / 1048576.0
+            w_bw   = w_bytes / 1048576.0
+            r_iops = job["read"]["iops"]
+            w_iops = job["write"]["iops"]
+            if "read" in rw_mode and "write" not in rw_mode:
+                parsed_score = r_bw
+            elif "write" in rw_mode and "read" not in rw_mode:
+                parsed_score = w_bw
+            else:
+                parsed_score = (r_bw + w_bw) / 2
+            base_metrics.update({
+                "read_MiB_s":   round(r_bw, 2),
+                "write_MiB_s":  round(w_bw, 2),
+                "read_iops":    round(r_iops, 0),
+                "write_iops":   round(w_iops, 0),
+                "read_lat_ms":  round(job["read"]["lat_ns"]["mean"] / 1e6, 3),
+                "write_lat_ms": round(job["write"]["lat_ns"]["mean"] / 1e6, 3),
+            })
+        except Exception as e:
+            parse_err = e
+
+    if rc != 0:
+        err_msg = (err or "").strip() or (f"fio code retour {rc}")
+        if not stopped:
+            base_metrics["erreur"] = err_msg[:300]
+        if cb: cb(100, "Arrêté" if stopped else "Erreur")
+        return BenchmarkResult(
+            "Stockage fio", "Stockage",
+            round(parsed_score, 2) if parsed_score is not None else None,
+            "MiB/s", dur, (out + ("\n" + err if err else "")).strip(),
+            status="stopped" if stopped else "error",
+            metrics=base_metrics, system_info=get_system_info(),
+            notes=("Arrêté avant la fin" if stopped else err_msg[:240]),
+            command=cmd_str,
+        )
+    if parsed_score is None:
+        msg = str(parse_err or "Sortie JSON fio illisible")
+        base_metrics["erreur"] = msg[:300]
+        if cb: cb(100, "Erreur")
+        return BenchmarkResult(
+            "Stockage fio", "Stockage", None, "MiB/s", dur,
+            (out + "\n" + msg).strip(), status="error",
+            metrics=base_metrics, system_info=get_system_info(),
+            notes=msg[:240], command=cmd_str,
+        )
+    if cb: cb(100, "Termine")
+    return BenchmarkResult("Stockage fio", "Stockage", round(parsed_score, 2), "MiB/s",
+                           dur, out, metrics=base_metrics, system_info=get_system_info(), command=cmd_str)
 
 
 # Rapport matériel détaillé

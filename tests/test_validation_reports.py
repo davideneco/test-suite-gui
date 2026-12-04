@@ -498,6 +498,86 @@ console.log('NODE_VALIDATION_OK');
         self.assertIn('data-bucket="storage_hdd"', doc)
         self.assertIn("benchBucketFilters", doc)
 
+    def test_preserve_data_on_error_across_all_benchmarks(self):
+        """Tout benchmark en erreur ou en exception conserve ses séries, scores partiels et affiche
+        le bandeau d'incident au-dessus des courbes dans le rapport HTML."""
+        from pathlib import Path
+        from unittest import mock
+        import core.runner as runner
+        import core.benchmarks as benchmarks
+        import core.bench_net as bench_net
+        from exporters.html_report import export_html
+
+        # 1. Filet de sécurité dans core/runner.py : une étape qui émet des séries puis plante
+        def crashing_gpu_bench(cb=None, series_cb=None, kill_event=None, **kw):
+            if series_cb:
+                series_cb({"t": 0.0, "gpu0_temp": 55.0, "gpu0_power": 180.0})
+                series_cb({"t": 5.0, "gpu0_temp": 79.0, "gpu0_power": 310.0})
+            raise RuntimeError("CUDA illegal memory access")
+
+        fake_catalog = [{
+            "id": "gpu_crash_test",
+            "name": "GPU crash test",
+            "category": "GPU",
+            "fn": crashing_gpu_bench,
+            "params": {},
+        }]
+        with mock.patch.object(benchmarks, "CATALOG", fake_catalog):
+            res_crash = runner._run_step_inner({"bench": "gpu_crash_test"})
+        self.assertEqual(res_crash.status, "error")
+        self.assertEqual(res_crash.category, "GPU")
+        self.assertIn("series", res_crash.metrics)
+        self.assertEqual(res_crash.metrics["series"]["gpu0_temp"], [55.0, 79.0])
+        self.assertEqual(res_crash.metrics["series"]["gpu0_power"], [180.0, 310.0])
+
+        # 2. bench_storage_fio : rc != 0 mais séries + JSON partiel conservés
+        partial_fio_json = json.dumps({
+            "jobs": [{
+                "read": {"bw_bytes": 524288000, "iops": 128000, "lat_ns": {"mean": 250000}},
+                "write": {"bw_bytes": 0, "iops": 0, "lat_ns": {"mean": 0}},
+            }]
+        })
+
+        def fake_poll_ssd(series, stop_ev, t0, path, on_series_cb):
+            series["t"].extend([0.0, 4.0])
+            series["temp"].extend([41.0, 56.0])
+            series["power"].extend([5.0, 8.5])
+
+        with mock.patch.dict(os.environ, {"BENCHSUITE_NO_FAULT_WATCH": "1"}), \
+             mock.patch.object(benchmarks, "tool_exists", return_value=True), \
+             mock.patch("core.safety.check_targets", return_value=("ok", "")), \
+             mock.patch.object(benchmarks, "_poll_ssd_sensors", side_effect=fake_poll_ssd), \
+             mock.patch.object(benchmarks, "_run", return_value=(1, partial_fio_json, "fio: I/O error on sector 42")):
+            res_fio = benchmarks.bench_storage_fio(path=self.tmp, rw_mode="randread", runtime_s=5)
+        self.assertEqual(res_fio.status, "error")
+        self.assertEqual(res_fio.score, 500.0)
+        self.assertEqual(res_fio.metrics.get("disk_temp_max_c"), 56.0)
+        self.assertEqual(res_fio.metrics["series"]["disk_temp"], [41.0, 56.0])
+
+        # 3. Réseau iperf3 : rc != 0 avec intervalles JSON partiels conservés
+        iperf_partial_json = json.dumps({
+            "intervals": [
+                {"sum": {"end": 1.0, "bits_per_second": 9_400_000_000}},
+                {"sum": {"end": 2.0, "bits_per_second": 9_600_000_000}},
+            ],
+            "error": "the client has unexpectedly closed the connection",
+        })
+        with mock.patch.dict(os.environ, {"BENCHSUITE_NO_FAULT_WATCH": "1"}), \
+             mock.patch.object(bench_net, "tool_exists", return_value=True), \
+             mock.patch.object(bench_net, "_iperf3_run", return_value=(1, iperf_partial_json, "", False)):
+            res_net = bench_net.bench_net_iperf_tcp(host="192.0.2.10", time_s=10)
+        self.assertEqual(res_net.status, "error")
+        self.assertEqual(res_net.score, 9500.0)
+        self.assertEqual(res_net.metrics["series"]["net_mbps"], [9400.0, 9600.0])
+
+        # 4. Rapport HTML : bandeau #chartStatusBanner + courbes conservées sur test en erreur
+        html_path = export_html([res_crash, res_net], self.tmp, {"system_name": "srv-err"}, {})
+        doc = Path(html_path).read_text(encoding="utf-8")
+        self.assertIn('id="chartStatusBanner"', doc)
+        self.assertIn("données conservées jusqu’à l’incident", doc)
+        self.assertIn("CUDA illegal memory access", doc)
+        self.assertIn("net_mbps", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

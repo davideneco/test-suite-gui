@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.33"
+VERSION    = "1.0.34"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -1631,17 +1631,25 @@ class BenchPage(Gtk.Box):
             self._progress.set_fraction(1.0)
             self._progress.set_text("⚠ Termine, mais sans traverser le reseau (adresse de cette machine)" if (result.metrics or {}).get("boucle_locale") else "Termine avec succes")
         elif result.status == "stopped":
-            self._score_val.set_markup('<span foreground="#f9e2af" size="xx-large">STOP</span>')
-            self._score_unit.set_text("Arrêté par utilisateur")
-            self._progress.set_text("Arrêté")
+            if result.score is not None:
+                self._score_val.set_markup(f'<span foreground="#f9e2af" weight="ultrabold">{result.score:.3f}</span>')
+                self._score_unit.set_text(f"{result.unit} — Arrêté par l'utilisateur (données partielles conservées)")
+            else:
+                self._score_val.set_markup('<span foreground="#f9e2af" size="xx-large">STOP</span>')
+                self._score_unit.set_text("Arrêté par utilisateur")
+            self._progress.set_text("Arrêté (données conservées)")
         elif result.status == "skipped":
             self._score_val.set_markup('<span foreground="#f9e2af" size="xx-large">N/D</span>')
             self._score_unit.set_text("Outil non installe")
             self._progress.set_text("Ignore")
         else:
-            self._score_val.set_markup('<span foreground="#f38ba8" size="xx-large">ERR</span>')
-            self._score_unit.set_text("Erreur")
-            self._progress.set_text("Erreur")
+            if result.score is not None:
+                self._score_val.set_markup(f'<span foreground="#f38ba8" weight="ultrabold">{result.score:.3f}</span>')
+                self._score_unit.set_text(f"{result.unit} — Erreur (données partielles conservées)")
+            else:
+                self._score_val.set_markup('<span foreground="#f38ba8" size="xx-large">ERR</span>')
+                self._score_unit.set_text("Erreur (voir métriques / courbes conservées)")
+            self._progress.set_text("Erreur (données conservées)")
 
         self._populate_metrics(result)
         self._log_buf.set_text(result.raw_output[:8000] if result.raw_output else "")

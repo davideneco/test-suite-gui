@@ -2,6 +2,17 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.34 — conservation universelle des données &amp; courbes sur erreur pour tous les benchmarks :</b> "
+    "(1) <b>Filet de sécurité du moteur de séquences (<tt>core/runner.py</tt>) :</b> "
+    "les points de télémétrie émis via <tt>series_cb</tt> sont désormais capturés au vol pour chaque étape ; si un test lève une exception imprévue, "
+    "sa vraie catégorie et toutes les séries relevées jusqu’à l’incident sont conservées dans le résultat. "
+    "(2) <b>Tous les benchs GPU / CPU / Stockage / Réseau (<tt>core/bench_compute.py</tt>, <tt>core/benchmarks.py</tt>, <tt>core/bench_net.py</tt>) :</b> "
+    "<tt>bench_gpu_dcgm</tt> conserve ses séries GPU même sur exception ; <tt>bench_gpu_oclburn</tt> récupère les débits/GFLOPS depuis le dernier relevé <tt>STAT</tt> si <tt>RESULT</tt> est absent ; "
+    "<tt>bench_storage_fio</tt> conserve ses courbes thermiques et parse le JSON partiel sur <tt>rc != 0</tt> ; <tt>bench_ram_stream</tt> relève et conserve les capteurs CPU/RAM ; "
+    "<tt>iperf3</tt> conserve ses intervalles mesurés (<tt>net_mbps</tt>) et le débit partiel même sur arrêt ou coupure réseau. "
+    "(3) <b>UI &amp; rapport HTML (<tt>main.py</tt>, <tt>exporters/html_report.py</tt>) :</b> "
+    "<tt>BenchPage._on_done</tt> affiche désormais les scores partiels conservés sur erreur ou arrêt, et l’onglet <b>Graphiques</b> du rapport HTML affiche "
+    "un bandeau d’incident explicite au-dessus des courbes conservées.",
     "<b>Version 1.0.33 — conservation des données FIO en cas d’erreur partielle &amp; séparation SSD / HDD (UI et rapport HTML) :</b> "
     "(1) <b>Données et températures conservées sur erreur partielle (<tt>core/fio_runner.py</tt>, <tt>core/runner.py</tt>, <tt>ui/fio_page.py</tt>) :</b> "
     "lorsqu’un disque parmi plusieurs échoue pendant un test <tt>fio</tt> multi-disques, les séries de températures, les débits, IOPS et latences des disques sains ne sont plus perdus. "
