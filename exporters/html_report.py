@@ -931,27 +931,103 @@ def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict 
         return " · ".join(parts) if parts else "—"
 
     bench_sections = []
-    category_rows = {"cpu": [], "storage": [], "gpu": [], "network": []}
+    category_rows = {"cpu": [], "storage_ssd": [], "storage_hdd": [], "storage": [], "gpu": [], "network": []}
     category_labels = {
-        "cpu": "CPU + RAM", "storage": "Stockage",
-        "gpu": "GPU", "network": "Réseau",
+        "cpu": "CPU + RAM",
+        "storage_ssd": "Stockage SSD / NVMe",
+        "storage_hdd": "Stockage HDD",
+        "storage": "Stockage",
+        "gpu": "GPU",
+        "network": "Réseau",
     }
     category_colors = {
-        "cpu": "#f97316", "storage": "#e879f9",
-        "gpu": "#a78bfa", "network": "#34d399",
+        "cpu": "#f97316",
+        "storage_ssd": "#e879f9",
+        "storage_hdd": "#f59e0b",
+        "storage": "#c084fc",
+        "gpu": "#a78bfa",
+        "network": "#34d399",
     }
+
+    # Carte nom de périphérique -> média ('SSD'/'HDD') depuis le snapshot système (pour les anciens rapports sans metrics.media)
+    _snap_disk_media: dict = {}
+    try:
+        _snap_st = (payload.get("system", {}).get("snapshot_at_start") or {}).get("stockage") or []
+        if isinstance(_snap_st, list):
+            for _sd in _snap_st:
+                if not isinstance(_sd, dict):
+                    continue
+                _dn = str(_sd.get("nom") or _sd.get("dev") or _sd.get("path") or "").strip().lower()
+                _dt = str(_sd.get("type") or _sd.get("media") or _sd.get("transport") or "").strip().upper()
+                _rot = _sd.get("rota")
+                if _dn:
+                    if "HDD" in _dt or _rot is True or str(_rot).strip() == "1":
+                        _snap_disk_media[_dn] = "HDD"
+                        _snap_disk_media[os.path.basename(_dn)] = "HDD"
+                    elif any(k in _dt for k in ("NVME", "SSD")) or _rot is False or str(_rot).strip() == "0":
+                        _snap_disk_media[_dn] = "SSD"
+                        _snap_disk_media[os.path.basename(_dn)] = "SSD"
+    except Exception:
+        pass
+
+    def _storage_media_for_result(res: BenchmarkResult) -> str:
+        """Retourne 'SSD', 'HDD' ou '' pour un résultat stockage (fonctionne aussi sur les anciens rapports)."""
+        mm = res.metrics or {}
+        med = str(mm.get("media") or "").strip().upper()
+        if med in ("SSD", "NVME"):
+            return "SSD"
+        if med == "HDD":
+            return "HDD"
+        cat_l = (res.category or "").strip().lower()
+        if "hdd" in cat_l:
+            return "HDD"
+        if "ssd" in cat_l or "nvme" in cat_l:
+            return "SSD"
+        si = getattr(res, "system_info", None) or {}
+        if isinstance(si, dict):
+            dt = str(si.get("disk_type") or "").strip().upper()
+            if "HDD" in dt:
+                return "HDD"
+            if "NVME" in dt or "SSD" in dt:
+                return "SSD"
+        pid = str(mm.get("profile_id") or "").strip().lower()
+        nm = (res.name or "").lower()
+        if pid.startswith("hdd_") or re.search(r"\bhdd\b", nm):
+            return "HDD"
+        if any(k in pid for k in ("nvme", "ssd", "jesd219", "snia")) or re.search(r"\b(nvme|ssd)\b", nm):
+            return "SSD"
+        # Vérifier le(s) chemin(s) (/dev/nvme* → SSD, sinon table snapshot)
+        raw_p = str(mm.get("path") or "")
+        parts = [p.strip().lower() for p in raw_p.split(",") if p.strip()]
+        if not parts:
+            m_dev = re.search(r"(/dev/[a-z0-9]+)", nm)
+            if m_dev:
+                parts = [m_dev.group(1)]
+        if parts:
+            if all("/dev/nvme" in p for p in parts):
+                return "SSD"
+            found_m = {_snap_disk_media.get(p) or _snap_disk_media.get(os.path.basename(p)) for p in parts}
+            found_m.discard(None)
+            if len(found_m) == 1:
+                return next(iter(found_m))
+        return ""
+
     def _bucket_for_result(res: BenchmarkResult) -> str:
         cat = (res.category or "").strip().lower()
-        for key, bucket in (("cpu", "cpu"), ("ram", "cpu"), ("stock", "storage"), ("gpu", "gpu"),
+        for key, bucket in (("cpu", "cpu"), ("ram", "cpu"), ("gpu", "gpu"),
                             ("réseau", "network"), ("reseau", "network"), ("network", "network")):
             if key in cat:
                 return bucket
+        if "stock" in cat:
+            med = _storage_media_for_result(res)
+            return "storage_hdd" if med == "HDD" else ("storage_ssd" if med == "SSD" else "storage")
         name = (res.name or "").lower()
         hay = f"{cat} {name}"
         if "gpu" in hay or "glmark" in hay:
             return "gpu"
         if "stock" in hay or "fio" in hay or re.search(r"\bdd\b", hay):
-            return "storage"
+            med = _storage_media_for_result(res)
+            return "storage_hdd" if med == "HDD" else ("storage_ssd" if med == "SSD" else "storage")
         if "réseau" in hay or "reseau" in hay or "network" in hay or "iperf" in hay:
             return "network"
         return "cpu"
@@ -1161,6 +1237,11 @@ def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict 
             + (f"<tr><td colspan='6'>{gpu_table_html}</td></tr>" if gpu_table_html else "")
         )
         
+        media_badge = ""
+        if bucket == "storage_ssd":
+            media_badge = '<span class="badge" style="border-color:#e879f9;color:#e879f9;background:rgba(232,121,249,0.12);">⚡ SSD / NVMe</span>'
+        elif bucket == "storage_hdd":
+            media_badge = '<span class="badge" style="border-color:#f59e0b;color:#f59e0b;background:rgba(245,158,11,0.12);">💽 HDD</span>'
         score_badge = ""
         if r.score is not None:
             score_badge = f'<span class="badge" style="border-color: #f97316; color: #f97316; background: rgba(249, 115, 22, 0.1);">Score : {r.score} {r.unit}</span>'
@@ -1176,14 +1257,16 @@ def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict 
                 f'</div></div>'
             )
 
+        cat_disp = category_labels.get(bucket, r.category) if bucket in ("storage_ssd", "storage_hdd") else r.category
         bench_sections.append(f"""
-          <section class="bench-card" data-bench-card="{idx}">
+          <section class="bench-card" data-bench-card="{idx}" data-bucket="{bucket}">
             <div class="bench-head">
               <div>
                 <h3>{_html.escape(r.name)}</h3>
-                <p class="muted">{_html.escape(r.category)} · {_html.escape(r.timestamp or '')}</p>
+                <p class="muted">{_html.escape(cat_disp)} · {_html.escape(r.timestamp or '')}</p>
               </div>
               <div class="bench-badges">
+                {media_badge}
                 {score_badge}
                 <span class="badge status-{_html.escape(str(r.status).lower())}">{_html.escape(str(r.status))}</span>
                 <span class="badge">{r.duration_s:.2f}s</span>
@@ -1211,16 +1294,49 @@ def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict 
             return rows
         return "<tr><td colspan='6'>Aucun test dans cette catégorie</td></tr>"
 
+    def _storage_card_html(title: str, rows_html: str, accent: str) -> str:
+        return (
+            f'<div class="card" style="margin-bottom:18px;border-left:3px solid {accent};">'
+            f'<div class="card-header"><h2>{title}</h2>'
+            f'<div class="table-actions" data-html2canvas-ignore="true">'
+            f'<button class="action-btn" onclick="copyTableToImage(this, this.closest(\'.card\').querySelector(\'table\'))">📸 Image</button>'
+            f'<button class="action-btn" onclick="copyTableToExcel(this, this.closest(\'.card\').querySelector(\'table\'))">📋 Excel</button>'
+            f'</div></div>'
+            f'<table><thead><tr><th>#</th><th>Test</th><th>Statut</th><th>Durée</th><th>Paramètres</th><th>Métriques clés</th></tr></thead>'
+            f'<tbody>{rows_html}</tbody></table></div>'
+        )
+
+    storage_cards_parts = []
+    if category_rows["storage_ssd"]:
+        storage_cards_parts.append(_storage_card_html("⚡ Résultats Stockage SSD / NVMe (fio)", "".join(category_rows["storage_ssd"]), "#e879f9"))
+    if category_rows["storage_hdd"]:
+        storage_cards_parts.append(_storage_card_html("💽 Résultats Stockage HDD (fio)", "".join(category_rows["storage_hdd"]), "#f59e0b"))
+    if category_rows["storage"]:
+        storage_cards_parts.append(_storage_card_html("💾 Résultats Stockage (fio / dd)", "".join(category_rows["storage"]), "#c084fc"))
+    if not storage_cards_parts:
+        storage_cards_parts.append(_storage_card_html("Résultats Stockage (fio / dd)", "<tr><td colspan='6'>Aucun test dans cette catégorie</td></tr>", "#e879f9"))
+    storage_cards_html = "".join(storage_cards_parts)
+
     cpu_rows = _rows_html("cpu")
-    storage_rows = _rows_html("storage")
     gpu_rows = _rows_html("gpu")
     network_rows = _rows_html("network")
+    _cat_order = ("cpu", "storage_ssd", "storage_hdd", "storage", "gpu", "network")
     category_cards = ''.join(
         f'<div class="stat-card"><div class="stat-label"><span class="stat-dot" style="color:{category_colors[k]};background:{category_colors[k]}"></span>{category_labels[k]}</div>'
         f'<div class="stat-val">{len(category_rows[k])}</div><div class="stat-range"><span>tests</span><span>{sum(1 for row in category_rows[k] if "status-ok" in row or ">ok<" in row.lower())} OK</span></div></div>'
-        for k in ("cpu", "storage", "gpu", "network") if category_rows[k]
+        for k in _cat_order if category_rows[k]
     )
-    covered_txt = ", ".join(category_labels[k] for k in ("cpu", "storage", "gpu", "network") if category_rows[k])
+    active_buckets = [k for k in _cat_order if category_rows[k]]
+    bench_filter_bar = ""
+    if len(active_buckets) > 1:
+        btns = ['<button class="filter-btn active" data-bf="all" onclick="filterBenchBucket(\'all\',this)">Tous</button>']
+        for k in active_buckets:
+            btns.append(
+                f'<button class="filter-btn" data-bf="{k}" onclick="filterBenchBucket(\'{k}\',this)">'
+                f'{_html.escape(category_labels[k])} ({len(category_rows[k])})</button>'
+            )
+        bench_filter_bar = '<div class="quick-filters" id="benchBucketFilters" style="margin-bottom:14px;">' + "".join(btns) + '</div>'
+    covered_txt = ", ".join(category_labels[k] for k in _cat_order if category_rows[k])
     covered_names = sorted({r.name for r in results})
     covered_sentence = (f"Tests du rapport : {_html.escape(', '.join(covered_names))}. " if covered_names else "")
 
@@ -1274,7 +1390,7 @@ def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict 
 <header><div class="topbar"><div><h1>BenchSuite — Rapport de validation</h1><p class="subtitle">Système testé : <b>%%SYSTEM%%</b> %%META_INFO%%· Export : %%EXPORTED%% · Version : %%VERSION%%</p><div class="top-actions"><button class="note-btn" id="downloadEditedHtml" type="button" title="Enregistre ce rapport HTML en conservant vos notes, alertes supprimées et validation manuelle">💾 Enregistrer HTML modifié</button><button class="note-btn" id="themeBtn" type="button" onclick="cycleTheme()" title="Thème : sombre → clair → automatique (suit le système), mémorisé dans ce navigateur">🌙 Sombre</button></div></div></div><div class="tabs" id="mainTabs"><button class="tab active" data-view="overview">Tableau de bord</button><button class="tab" data-view="cpu">CPU + RAM</button><button class="tab" data-view="storage">Stockage</button><button class="tab" data-view="gpu">GPU</button><button class="tab" data-view="network">Réseau</button><button class="tab" data-view="nvbandwidth" id="nvbandwidthTab" style="display:none">NVIDIA nvbandwidth</button><button class="tab" data-view="charts">Graphique</button><button class="tab" data-view="electronics">Séquence &amp; électronique</button><button class="tab" data-view="system">Système</button><button class="tab" data-view="benches">Résultats détaillés</button><button class="tab" data-view="compare">Comparaison HTML</button><button class="tab" data-view="json">JSON brut</button></div></header>
 <main><section id="overview" class="view active">%%DIAGNOSTIC_BOX%%<div class="stat-grid"><div class="stat-card"><div class="stat-label"><span class="stat-dot" style="color:#3b82f6;background:#3b82f6"></span>Benchmarks</div><div class="stat-val">%%COUNT%%</div><div class="stat-range"><span>Total</span><span>rapport</span></div></div><div class="stat-card"><div class="stat-label"><span class="stat-dot" style="color:#10b981;background:#10b981"></span>OK</div><div class="stat-val">%%OK%%</div><div class="stat-range"><span>Validés</span><span>sans erreur</span></div></div><div class="stat-card"><div class="stat-label"><span class="stat-dot" style="color:#ef4444;background:#ef4444"></span>Échecs</div><div class="stat-val">%%FAILED%%</div><div class="stat-range"><span>À vérifier</span><span>logs inclus</span></div></div>%%STOP_CARD%%<div class="stat-card"><div class="stat-label"><span class="stat-dot" style="color:#a855f7;background:#a855f7"></span>Système</div><div class="stat-val" style="font-size:18px">%%SYSTEM%%</div><div class="stat-range"><span>snapshot</span><span>départ</span></div></div></div><div class="card"><h2>Tests couverts</h2><p class="muted">%%COVERED%%Les graphiques utilisent les séries temporelles quand elles existent, sinon les métriques numériques du test.</p><div class="stat-grid" style="margin-top:16px;margin-bottom:0">%%CATEGORY_CARDS%%</div></div></section>
 <section id="cpu" class="view"><div class="card"><div class="card-header"><h2>Résultats CPU + RAM</h2><div class="table-actions" data-html2canvas-ignore="true"><button class="action-btn" onclick="copyTableToImage(this, this.closest('.card').querySelector('table'))">📸 Image</button><button class="action-btn" onclick="copyTableToExcel(this, this.closest('.card').querySelector('table'))">📋 Excel</button></div></div><table><thead><tr><th>#</th><th>Test</th><th>Statut</th><th>Durée</th><th>Paramètres</th><th>Métriques clés</th></tr></thead><tbody>%%CPU_ROWS%%</tbody></table></div></section>
-<section id="storage" class="view"><div class="card"><div class="card-header"><h2>Résultats Stockage (fio / dd)</h2><div class="table-actions" data-html2canvas-ignore="true"><button class="action-btn" onclick="copyTableToImage(this, this.closest('.card').querySelector('table'))">📸 Image</button><button class="action-btn" onclick="copyTableToExcel(this, this.closest('.card').querySelector('table'))">📋 Excel</button></div></div><table><thead><tr><th>#</th><th>Test</th><th>Statut</th><th>Durée</th><th>Paramètres</th><th>Métriques clés</th></tr></thead><tbody>%%STORAGE_ROWS%%</tbody></table></div></section>
+<section id="storage" class="view">%%STORAGE_CARDS%%</section>
 <section id="gpu" class="view"><div class="card"><div class="card-header"><h2>Résultats GPU</h2><div class="table-actions" data-html2canvas-ignore="true"><button class="action-btn" onclick="copyTableToImage(this, this.closest('.card').querySelector('table'))">📸 Image</button><button class="action-btn" onclick="copyTableToExcel(this, this.closest('.card').querySelector('table'))">📋 Excel</button></div></div><table><thead><tr><th>#</th><th>Test</th><th>Statut</th><th>Durée</th><th>Paramètres</th><th>Métriques clés</th></tr></thead><tbody>%%GPU_ROWS%%</tbody></table></div></section>
 <section id="network" class="view"><div class="card"><div class="card-header"><h2>Résultats Réseau</h2><div class="table-actions" data-html2canvas-ignore="true"><button class="action-btn" onclick="copyTableToImage(this, this.closest('.card').querySelector('table'))">📸 Image</button><button class="action-btn" onclick="copyTableToExcel(this, this.closest('.card').querySelector('table'))">📋 Excel</button></div></div><table><thead><tr><th>#</th><th>Test</th><th>Statut</th><th>Durée</th><th>Paramètres</th><th>Métriques clés</th></tr></thead><tbody>%%NETWORK_ROWS%%</tbody></table></div></section>
 <section id="nvbandwidth" class="view"><div class="card"><h2>Matrice &amp; Résultats détaillés NVIDIA nvbandwidth</h2><p class="muted">Mesures de bande passante et de latence inter-GPU (PCIe/NVLink) et CPU-GPU.</p><div id="nvbandwidthContent" style="margin-top:20px;"></div></div></section>
@@ -1282,7 +1398,7 @@ def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict 
 <section id="electronics" class="view"><p class="muted" style="margin-bottom:14px">Relevés passifs pris pendant les tests : capteurs électroniques (tensions, courants, puissances, ventilateurs, températures de carte), inventaire matériel avant / après et journaux (BMC, noyau).</p>%%ELECTRONICS%%</section>
 <script type="application/json" id="elecData">%%ELEC_DATA%%</script>
 <section id="system" class="view"><input class="search" placeholder="Filtrer les infos système..." oninput="filterTable(this,'systemTable')"><div class="card"><div class="card-header"><h2>Informations système au départ</h2><div class="table-actions" data-html2canvas-ignore="true"><button class="action-btn" onclick="copyTableToImage(this, this.closest('.card').querySelector('table'))">📸 Image</button><button class="action-btn" onclick="copyTableToExcel(this, this.closest('.card').querySelector('table'))">📋 Excel</button></div></div><table id="systemTable"><thead></thead><tbody>%%SYS_ROWS%%</tbody></table></div></section>
-<section id="benches" class="view"><input class="search" placeholder="Filtrer les benchmarks par nom ou catégorie..." oninput="filterBenches(this)" style="margin-bottom: 18px; width: 100%;">%%BENCH_SECTIONS%%</section>
+<section id="benches" class="view">%%BENCH_FILTER_BAR%%<input class="search" id="benchSearchInput" placeholder="Filtrer les benchmarks par nom ou catégorie..." oninput="filterBenches(this)" style="margin-bottom: 18px; width: 100%;">%%BENCH_SECTIONS%%</section>
 <section id="compare" class="view"><div class="card"><h2>Comparer les graphiques avec d'autres rapports HTML BenchSuite</h2><p class="muted">Charge un ou plusieurs fichiers HTML générés par BenchSuite. Les courbes sont superposées par benchmark et par métrique. Couleur = rapport/fichier, style de ligne = série détectée. Tu peux renommer chaque rapport ci-dessous.</p><div class="toolbar-row"><input class="search" type="file" id="compareFiles" multiple accept=".html,text/html"><select class="select" id="compareBenchSelect"></select></div><div id="compareReportNames" class="report-name-grid"></div><div class="tabs subtabs" id="compareMetricTabs"></div><div class="chart-container"><div class="chart-toolbar"><div><h2 id="compareTitle">Comparaison</h2><p class="subtitle" id="compareSubtitle">Rapport courant inclus automatiquement (Clic-gauche glisser pour zoomer, Double-clic pour réinitialiser)</p></div><div style="display:flex;gap:10px;flex-wrap:wrap"><button id="compareResetZoomBtn" class="note-btn" style="display:none; font-size:12px; padding:6px 10px;">Réinitialiser le zoom</button><button class="note-btn" style="font-size:12px;padding:6px 10px" onclick="chartShot('compare',this)">📷 Copier le graphique</button><button class="note-btn" style="font-size:12px;padding:6px 10px" onclick="chartShot('compare',this,true)">💾 PNG</button></div></div><div class="legend" id="compareLegend"></div><div class="chart-wrap compare-wrap"><canvas id="compareChart" role="img" aria-label="Comparaison graphique BenchSuite"></canvas></div></div><div id="compareOutput"></div></div></section>
 <section id="json" class="view"><pre id="jsonDump"></pre></section></main>
 <script>
@@ -1671,7 +1787,10 @@ const METRIC_GROUPS={temp:{label:'Température',unit:'°C',match:[/(^|_)temp($|_
 let activeMetric='temp',hiddenSeries={},hiddenCompareSeries={},mainChart=null,showConstructorLimit=false;let compareReports=[{label:(payload.system&&payload.system.name)||'Rapport courant',customName:(payload.system&&payload.system.name)||'Rapport courant',payload,selectedBenchIdx:0}];let compareMetric='temp',compareChart=null;
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function filterTable(inp,id){const q=inp.value.toLowerCase();document.querySelectorAll('#'+id+' tbody tr').forEach(r=>{r.style.display=r.textContent.toLowerCase().includes(q)?'':'none'})}
-function filterBenches(inp){const q=inp.value.toLowerCase();document.querySelectorAll('#benches .bench-card').forEach(card=>{const title=(card.querySelector('h3')?.textContent||'').toLowerCase();const cat=(card.querySelector('.muted')?.textContent||'').toLowerCase();card.style.display=(title.includes(q)||cat.includes(q))?'':'none'})}
+let activeBenchBucket='all';
+function applyBenchFilters(){const inp=document.getElementById('benchSearchInput');const q=(inp?inp.value:'').toLowerCase();document.querySelectorAll('#benches .bench-card').forEach(card=>{const title=(card.querySelector('h3')?.textContent||'').toLowerCase();const cat=(card.querySelector('.muted')?.textContent||'').toLowerCase();const bk=(card.getAttribute('data-bucket')||'');const okB=(activeBenchBucket==='all'||bk===activeBenchBucket);const okQ=(!q||title.includes(q)||cat.includes(q));card.style.display=(okB&&okQ)?'':'none'})}
+function filterBenches(){applyBenchFilters()}
+function filterBenchBucket(bk,btn){activeBenchBucket=bk||'all';document.querySelectorAll('#benchBucketFilters .filter-btn').forEach(b=>b.classList.remove('active'));if(btn)btn.classList.add('active');applyBenchFilters()}
 function numericArray(v){return Array.isArray(v)&&v.length>1&&v.some(x=>Number.isFinite(+x))}
 function timeArray(m){const nested=(m.series&&typeof m.series==='object')?m.series:{};const t=nested.t||m.series_t||m.t||m.time||m.secs||[];if(numericArray(t))return t.map(Number);let n=0;for(const src of [nested,m||{}])for(const v of Object.values(src))if(numericArray(v))n=Math.max(n,v.length);return Array.from({length:n},(_,i)=>i)}
 function gpuInventory(){const sys=(payload.system&&payload.system.snapshot_at_start)||{};if(Array.isArray(sys.gpu))return sys.gpu;if(Array.isArray(sys.gpus))return sys.gpus;return []}
@@ -1684,6 +1803,7 @@ var LBL_PATHS=[];
 function shortDevName(p){const s=String(p||'').trim();if(!s)return '';return s.startsWith('/dev/')?s.slice(5):s}
 function niceSeriesLabel(k,groupKey){if(LBL_MAP[k])return LBL_MAP[k];if(SERIES_LABELS[k])return SERIES_LABELS[k];if((LBL_KIND==='cpu'||LBL_KIND==='ram')&&CPU_LABELS[k])return CPU_LABELS[k];let m2=k.match(/^gpu(\d+)_to_gpu(\d+)(_gb_s|_ns)?$/i);if(m2){return gpuDisplayName(+m2[1])+" ➔ "+gpuDisplayName(+m2[2])}let m=k.match(/^gpu(\d+)_(.+)$/i);if(m){const gpu=gpuDisplayName(+m[1]);const raw=m[2].toLowerCase();let coreName='Cœur';try{const gv=(gpuInventory()[+m[1]])||{};if(String(gv.fabricant||'')==='Intel')coreName='Cœur (PKG)'}catch(e){}const sMap={'temp_mctrl':'Contrôleur mémoire (secondaire)','temp_pcie':'Puce PCIe (secondaire)','temp_vram_ch_max':'Canaux VRAM max (secondaire)','temp_vr':'Régulateur VR (secondaire)','temp':coreName,'temp_c':coreName,'temp_max_c':'Cœur max','temp_moy_c':'Cœur moy','temp_hotspot':'Hotspot','temp_hotspot_max_c':'Hotspot max','temp_hotspot_moy_c':'Hotspot moy','hotspot':'Hotspot','temp_vram':'VRAM','temp_vram_max_c':'VRAM max','temp_vram_moy_c':'VRAM moy','vram':'VRAM','power':'Puissance','power_max_w':'Puissance max','power_moy_w':'Puissance moy','voltage_v':'Tension (V)','voltage_moy_v':'Tension moy (V)','voltage_max_v':'Tension max (V)','freq_graphics':'Fréq. GPU','freq_graphics_min_mhz':'Fréq. GPU min','freq_graphics_max_mhz':'Fréq. GPU max','freq_request':'Fréq. GPU demandée','freq_request_min_mhz':'Fréq. GPU demandée min','freq_request_max_mhz':'Fréq. GPU demandée max','freq_memory':'Fréq. VRAM','freq_memory_min_mhz':'Fréq. VRAM min','freq_memory_max_mhz':'Fréq. VRAM max','freq_media':'Fréq. Media','freq_media_min_mhz':'Fréq. Media min','freq_media_max_mhz':'Fréq. Media max','freq_media_request':'Fréq. Media demandée','freq_media_request_max_mhz':'Fréq. Media demandée max','util':'Charge GPU (%)','util_moy_pct':'Charge GPU moy (%)','util_max_pct':'Charge GPU max (%)','util_compute':'Moteur Compute (%)','util_compute_moy_pct':'Moteur Compute moy (%)','util_compute_max_pct':'Moteur Compute max (%)','util_render':'Moteur Render (%)','util_copy':'Moteur Copy (%)','util_media':'Moteur Media (%)','util_3d':'Moteur 3D (%)','eu_active':'EU actives (%)','eu_stall':'EU en attente (%)','mem_util':'VRAM utilisée (%)','mem_util_moy_pct':'VRAM utilisée moy (%)','mem_util_max_pct':'VRAM utilisée max (%)','mem_bw':'Bande passante VRAM (%)','mem_used_mib':'VRAM utilisée (MiB)','mem_used_moy_mib':'VRAM utilisée moy (MiB)','mem_used_max_mib':'VRAM utilisée max (MiB)','mem_read_kbps':'Lecture VRAM (kB/s)','mem_write_kbps':'Écriture VRAM (kB/s)','pcie_read_kbps':'Lecture PCIe (kB/s)','pcie_write_kbps':'Écriture PCIe (kB/s)','fan_rpm':'Ventilateur 1 (RPM)','fan_rpm_max':'Ventilateur 1 max (RPM)','fan2_rpm':'Ventilateur 2 (RPM)','fan2_rpm_max':'Ventilateur 2 max (RPM)','fan3_rpm':'Ventilateur 3 (RPM)','fan3_rpm_max':'Ventilateur 3 max (RPM)','ras_reset':'RAS — Resets','ras_programming_errors':'RAS — Erreurs prog.','ras_driver_errors':'RAS — Erreurs pilote','ras_cache_corr':'RAS — Cache corr.','ras_cache_uncorr':'RAS — Cache non corr.','ras_mem_corr':'RAS — Mémoire corr.','ras_mem_uncorr':'RAS — Mémoire non corr.','ras_errors_total':'RAS — Total erreurs','delta_hotspot_max_c':'ΔT Hotspot-Cœur max','delta_hotspot_moy_c':'ΔT Hotspot-Cœur moy','delta_hotspot_status':'Statut ΔT','throttle_thermal_detected':'Throttling thermique','throttle_thermal_samples':'Éch. throttling'};if(sMap[raw])return gpu+' — '+sMap[raw];return gpu+' — '+raw.replace(/^temp_/,'').replaceAll('_',' ')}let m_soc=k.match(/^(temp|freq|power|cpu_pct)_s(\d+)$/i);if(m_soc){const kind=m_soc[1]==='temp'?'Température':(m_soc[1]==='freq'?'Fréquence':(m_soc[1]==='power'?'Puissance':'Charge'));return 'CPU Socket '+m_soc[2]+' ('+kind+')'}let m_dimm=k.match(/^(temp|power)_dimm_(.+)$/i);if(m_dimm){const kind=m_dimm[1]==='temp'?'Température':'Puissance';return 'RAM '+m_dimm[2].toUpperCase().replaceAll('_',' ')+' ('+kind+')'}let m_vrm=k.match(/^(temp|power)_vrm_(.+)$/i);if(m_vrm){return 'VRM '+m_vrm[2].toUpperCase().replaceAll('_',' ')+' ('+(m_vrm[1]==='temp'?'Température':'Puissance')+')'}let m_ssd=k.match(/^ssd(\d+)_(temp|power)$/i);if(m_ssd){const di=+m_ssd[1],dev=shortDevName(LBL_PATHS[di]||'');const kind=m_ssd[2].toLowerCase()==='temp'?'Température':'Puissance';return (dev||('Disque '+di))+' — '+kind}if(/^(series_)?(disk_)?(temp|power)$/i.test(k)&&LBL_KIND==='storage'){const dev=LBL_PATHS.length===1?shortDevName(LBL_PATHS[0]):'Disque';const kind=/power/i.test(k)?'Puissance':'Température';return (dev||'Disque')+' — '+kind}return k.replace(/^series_/,'').replace(/^ssd(\d+)_/i,'disque$1_').replaceAll('_',' ')}
 function benchKind(result){const cat=(((result&&result.category)||'')+'').toLowerCase();if(/gpu/.test(cat))return 'gpu';if(/stock/.test(cat))return 'storage';if(/réseau|reseau|network/.test(cat))return 'network';if(/cpu|ram/.test(cat))return /ram/.test(cat)&&!/cpu/.test(cat)?'ram':'cpu';const txt=((result&&result.category)||'')+' '+((result&&result.name)||'');const s=txt.toLowerCase();if(/gpu|glmark|fryer|burn/.test(s))return 'gpu';if(/stock|fio|\bdd\b|disk|nvme|ssd/.test(s))return 'storage';if(/réseau|reseau|network|iperf/.test(s))return 'network';if(/ram|memtest|memory|\bvm\b/.test(s))return 'ram';if(/cpu|stress|sysbench/.test(s))return 'cpu';return 'other'}
+function storageMediaTag(r){if(!r||benchKind(r)!=='storage')return '';const m=(r.metrics||{});const med=String(m.media||'').toUpperCase();if(med==='HDD')return '[HDD] ';if(med==='SSD'||med==='NVME')return '[SSD] ';const txt=((r.category||'')+' '+(r.name||'')+' '+(m.profile_id||'')).toLowerCase();if(/\bhdd\b|hdd_/.test(txt))return '[HDD] ';if(/\b(ssd|nvme)\b|\/dev\/nvme/.test(txt+' '+(m.path||'')))return '[SSD] ';return ''}
 function allowedMetricSet(result){const kind=benchKind(result);let pref=METRIC_ORDER;if(kind==='gpu'){const isNv=/nvbandwidth/i.test((result&&result.name)||"");pref=isNv?['throughput','latency','temp','power','gpu_clock','mem_clock','gpu_util','fan','voltage','ram','errors']:['temp','power','gpu_clock','mem_clock','gpu_util','fan','voltage','ram','throughput','errors']}else if(kind==='cpu'){pref=['temp','power','cpu_load','cpu_freq','throughput','errors']}else if(kind==='ram'){pref=['ram','throughput','temp','power','errors']}else if(kind==='storage'){pref=['throughput','iops','latency','temp','power','errors']}else if(kind==='network'){pref=['network','throughput','latency','temp','power','errors']}return Array.from(new Set([...pref,...METRIC_ORDER]))}
 function isMetricKey(k,groupKey,conf){if(['series_t','t','time','secs'].includes(k))return false;const key=String(k);if(groupKey==='ram'){if(/(^|\.)(series_)?ram_(temp|power)/i.test(key))return false;if(/^(series_)?ram_(used|total|write|read|errors)/i.test(key))return true}if(groupKey==='iops')return /iops/i.test(key)&&!/\(ms\)\s*$|_ms$/i.test(key);if(groupKey==='throughput'){if(/iops/i.test(key))return false;if(/mem_used|memory_used|_mib$/i.test(key))return false}if(groupKey==='latency'||groupKey==='throughput'){const isTput=/\((MiB\/s|MB\/s|Mo\/s|Go\/s|GiB\/s|IOPS|kB\/s)\)\s*$/i.test(key)||/(MiB_s|MB_s|IOPS|mo_s|go_s|gb_s|_gbs|kbps)$/i.test(key),isLat=/\(ms\)\s*$/i.test(key)||/_ms$/i.test(key);if(groupKey==='latency'&&isTput)return false;if(groupKey==='throughput'&&isLat)return false;if(groupKey==='latency'&&/\(ms\)\s*$/i.test(key))return true}if(groupKey==='temp')return /(^|_)temp($|_|\d|erature)|temperature|delta_hotspot/i.test(key);if(groupKey==='power')return /(^|_)power($|_|\d)|watt|watts|puissance|pin|pout/i.test(key);if(groupKey==='cpu_freq')return (/^series_freq$/i.test(key)||/cpu.*freq|freq.*cpu/i.test(key)||/^freq_s\d+$|^freq$/i.test(key))&&!/gpu|graphics|mem|memory|vram/i.test(key);if(groupKey==='cpu_load')return /^series_cpu_pct$|^cpu_pct_s\d+$|cpu_pct|cpu.*load|load.*cpu|charge/i.test(key);if(groupKey==='gpu_clock')return (/freq.*graphics|graphics.*freq|freq_request|freq_media|gpu.*clock|clock.*gpu|sm.*clock|gr.*clock|core.*clock|freq_graphics/i.test(key))&&!/mem|memory|vram/i.test(key);if(groupKey==='mem_clock')return /freq.*mem|mem.*freq|memory.*clock|clock.*mem|vram.*clock|freq_memory/i.test(key);return conf.match.some(rx=>rx.test(key))}
 function hasPositiveValue(v){return Array.isArray(v)&&v.some(x=>Number.isFinite(+x)&&+x>0)}
@@ -1696,7 +1816,7 @@ function preferredMetricFor(r){const list=applicableMetrics(r);return list[0]||'
 function groupLabel(result,g){const base=(METRIC_GROUPS[g]||{}).label||g;if(result&&g==='ram'&&benchKind(result)==='gpu'){try{const ser=groupSeries(result,'ram').series,sc=groupScalars(result,'ram');const allKeys=ser.map(x=>x.key).concat(sc.map(x=>x.key));if(allKeys.length&&allKeys.every(k=>/gpu\d+_mem_used/i.test(k)))return 'VRAM utilisée'}catch(e){}}if(!result||benchKind(result)!=='ram'||(g!=='temp'&&g!=='power'))return base;let hasRam=false,hasCpu=false;const rx=/ram|dimm/i;try{groupSeries(result,g).series.forEach(function(x){if(!x.data.some(function(v){return +v>0}))return;if(rx.test(x.key))hasRam=true;else hasCpu=true});groupScalars(result,g).forEach(function(x){if(!(x.value>0))return;if(rx.test(x.key))hasRam=true;else hasCpu=true})}catch(e){}const w=g==='temp'?'Température':'Puissance';return hasRam&&hasCpu?w+' RAM + CPU':(hasRam?w+' RAM':w+' CPU (pas de capteur RAM)')}
 function renderMetricTabs(rootId,attr,metrics,active,onPick,result){const root=document.getElementById(rootId);if(!root)return;root.innerHTML=metrics.map(g=>'<button class="tab '+(g===active?'active':'')+'" data-'+attr+'="'+g+'">'+escapeHtml(groupLabel(result,g))+'</button>').join('')||'<span class="muted" style="padding:8px 10px">Aucune métrique graphique pour ce test</span>';root.querySelectorAll('[data-'+attr+']').forEach(b=>b.onclick=()=>onPick(b.getAttribute('data-'+attr)))}
 function setActiveMetric(g){activeMetric=g}
-function benchOptions(){const sel=document.getElementById('benchSelect');if(!sel)return;sel.innerHTML=(payload.results||[]).map((r,i)=>'<option value="'+i+'">'+(i+1)+' — '+escapeHtml(r.name||'Benchmark')+'</option>').join('');sel.onchange=()=>{hiddenSeries={};const r=(payload.results||[])[+sel.value];setActiveMetric(preferredMetricFor(r));buildMainChart()};if((payload.results||[]).length)setActiveMetric(preferredMetricFor(payload.results[0]))}
+function benchOptions(){const sel=document.getElementById('benchSelect');if(!sel)return;sel.innerHTML=(payload.results||[]).map((r,i)=>'<option value="'+i+'">'+(i+1)+' — '+escapeHtml(storageMediaTag(r)+(r.name||'Benchmark'))+'</option>').join('');sel.onchange=()=>{hiddenSeries={};const r=(payload.results||[])[+sel.value];setActiveMetric(preferredMetricFor(r));buildMainChart()};if((payload.results||[]).length)setActiveMetric(preferredMetricFor(payload.results[0]))}
 function calcStats(arr){const vals=(arr||[]).map(Number).filter(Number.isFinite);if(!vals.length)return null;const sum=vals.reduce((a,b)=>a+b,0);return {min:Math.min(...vals),max:Math.max(...vals),avg:sum/vals.length}}
 function fmt(v){if(!Number.isFinite(v))return '-';if(Math.abs(v)>=1000)return String(Math.round(v));return v.toFixed(1)}
 const ZERO_Y_METRICS={throughput:1,iops:1,power:1,cpu_load:1,gpu_util:1,ram:1,fan:1,errors:1,latency:1};
@@ -2150,12 +2270,13 @@ benchOptions();compareBenchOptions();renderCompareReportControls();bindNoteEdito
         .replace("%%COVERED%%", covered_sentence)
         .replace("%%CATEGORY_CARDS%%", category_cards)
         .replace("%%CPU_ROWS%%", cpu_rows)
-        .replace("%%STORAGE_ROWS%%", storage_rows)
+        .replace("%%STORAGE_CARDS%%", storage_cards_html)
         .replace("%%GPU_ROWS%%", gpu_rows)
         .replace("%%NETWORK_ROWS%%", network_rows)
         .replace("%%SYS_ROWS%%", sys_rows)
         .replace("%%ELECTRONICS%%", electronics_html)
         .replace("%%ELEC_DATA%%", elec_json)
+        .replace("%%BENCH_FILTER_BAR%%", bench_filter_bar)
         .replace("%%BENCH_SECTIONS%%", ''.join(bench_sections)))
     if not electronics_html:
         html_doc = html_doc.replace('<button class="tab" data-view="electronics">Séquence &amp; électronique</button>', "")
@@ -2171,7 +2292,10 @@ benchOptions();compareBenchOptions();renderCompareReportControls();bindNoteEdito
         html_doc = re.sub(r'<div class="card"><h2>Tests couverts</h2>.*?(?=</section>)', "", html_doc, count=1, flags=re.S)
     if results:
         for bucket, label in (("cpu", "CPU + RAM"), ("storage", "Stockage"), ("gpu", "GPU"), ("network", "Réseau")):
-            if not category_rows[bucket]:
+            has_bucket_rows = bool(
+                category_rows["storage"] or category_rows["storage_ssd"] or category_rows["storage_hdd"]
+            ) if bucket == "storage" else bool(category_rows[bucket])
+            if not has_bucket_rows:
                 html_doc = html_doc.replace(f'<button class="tab" data-view="{bucket}">{label}</button>', "")
                 html_doc = re.sub(rf'<section id="{bucket}" class="view">.*?</section>', "", html_doc, count=1, flags=re.S)
     with open(path, "w", encoding="utf-8") as f:

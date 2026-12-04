@@ -352,6 +352,152 @@ console.log('NODE_VALIDATION_OK');
         self.assertEqual(r.returncode, 0, msg=f"Node JS failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
         self.assertIn("NODE_VALIDATION_OK", r.stdout)
 
+    def test_fio_partial_error_keeps_healthy_disks_data_and_temps(self):
+        """Quand 1 disque sur 3 est en erreur dans FIO (rc != 0 avec JSON ou erreur d'ouverture),
+        les 2 autres disques gardent leurs résultats OK et leurs courbes de température."""
+        from unittest import mock
+        from core import fio_runner
+        from core.runner import _fio_result, _split_multidisk_fio
+
+        def _mk_job(name, dev, r_bw, w_bw, err_code=0, err_msg=""):
+            return {
+                "jobname": name,
+                "error": err_code,
+                "error_msg": err_msg,
+                "job_options": {"filename": dev},
+                "read": {"bw_bytes": int(r_bw * 1e6), "iops": r_bw * 100, "lat_ns": {"mean": 500000}},
+                "write": {"bw_bytes": int(w_bw * 1e6), "iops": w_bw * 100, "lat_ns": {"mean": 600000}},
+            }
+
+        # Cas 1 : fio sort avec rc=1 mais fournit le JSON (nvme0n1 & nvme1n1 OK, nvme2n1 en erreur EIO)
+        fake_json = json.dumps({
+            "jobs": [
+                _mk_job("job0", "/dev/nvme0n1", 1200.0, 900.0, 0),
+                _mk_job("job1", "/dev/nvme1n1", 1180.0, 880.0, 0),
+                _mk_job("job2", "/dev/nvme2n1", 0.0, 0.0, 5, "Input/output error"),
+            ]
+        })
+
+        def fake_popen(cmd, timeout_s, stop_fn, cb, expected_runtime_s=30, target_path="", series=None, on_series=None):
+            if series is not None:
+                series["t"] = [0.0, 10.0, 20.0]
+                series["disk_temp"] = [38.0, 46.0, 51.0]
+                series["disk_power"] = [0.0, 0.0, 0.0]
+                series["ssd0_temp"] = [38.0, 46.0, 51.0]
+                series["ssd1_temp"] = [36.0, 44.0, 49.0]
+                series["ssd2_temp"] = [35.0, 40.0, 40.0]
+            return 1, fake_json, "fio: pid=1234, err=5/file:io_u.c:1800, func=io_u error, error=Input/output error"
+
+        with mock.patch.dict(os.environ, {"BENCHSUITE_NO_FAULT_WATCH": "1"}), \
+             mock.patch.object(fio_runner, "tool_exists", return_value=True), \
+             mock.patch.object(fio_runner, "best_engine", return_value="libaio"), \
+             mock.patch("core.safety.check_targets", return_value=("ok", "")), \
+             mock.patch("core.privileged.ensure_elevated_session", return_value=(True, "")), \
+             mock.patch.object(fio_runner, "_nvme_snapshot", return_value=[]), \
+             mock.patch.object(fio_runner, "_run_fio_popen", side_effect=fake_popen):
+            rd = fio_runner.run_fio_from_params(
+                path="/dev/nvme0n1,/dev/nvme1n1,/dev/nvme2n1",
+                rw_mode="randrw", bs="16k", runtime_s=60, raw_device=True,
+            )
+
+        self.assertTrue(rd.get("partial_ok"))
+        self.assertEqual(len(rd["metrics"]["jobs_details"]), 3)
+        br = _fio_result("fio — Chauffe aléatoire mixte soutenue", rd, 0.0, "/dev/nvme0n1,/dev/nvme1n1,/dev/nvme2n1", media="ssd", profile_id="heat_rand_mixed_1h")
+        split = _split_multidisk_fio(br)
+        self.assertEqual(len(split), 3)
+        self.assertEqual([r.status for r in split], ["ok", "ok", "error"])
+        self.assertEqual([r.category for r in split], ["Stockage SSD", "Stockage SSD", "Stockage SSD"])
+        self.assertEqual(split[0].metrics.get("disk_temp_max_c"), 51.0)
+        self.assertEqual(split[1].metrics.get("disk_temp_max_c"), 49.0)
+        self.assertGreater(split[0].score, 1000.0)
+        self.assertIn("Input/output error", split[2].notes)
+
+        # Cas 2 : 1 disque échoue à l'ouverture (Device or resource busy, 0 JSON) -> relance auto sur les 2 disques sains
+        calls = []
+
+        def fake_popen_open_err(cmd, timeout_s, stop_fn, cb, expected_runtime_s=30, target_path="", series=None, on_series=None):
+            calls.append(target_path)
+            if "/dev/nvme2n1" in target_path:
+                return 1, "", "fio: failed opening blockdev /dev/nvme2n1: Device or resource busy"
+            if series is not None:
+                series["t"] = [0.0, 10.0]
+                series["disk_temp"] = [42.0, 50.0]
+                series["ssd0_temp"] = [42.0, 50.0]
+                series["ssd1_temp"] = [40.0, 48.0]
+            ok_json = json.dumps({
+                "jobs": [
+                    _mk_job("job0", "/dev/nvme0n1", 1000.0, 800.0, 0),
+                    _mk_job("job1", "/dev/nvme1n1", 980.0, 790.0, 0),
+                ]
+            })
+            return 0, ok_json, ""
+
+        with mock.patch.dict(os.environ, {"BENCHSUITE_NO_FAULT_WATCH": "1"}), \
+             mock.patch.object(fio_runner, "tool_exists", return_value=True), \
+             mock.patch.object(fio_runner, "best_engine", return_value="libaio"), \
+             mock.patch("core.safety.check_targets", return_value=("ok", "")), \
+             mock.patch("core.privileged.ensure_elevated_session", return_value=(True, "")), \
+             mock.patch.object(fio_runner, "_nvme_snapshot", return_value=[]), \
+             mock.patch.object(fio_runner, "_run_fio_popen", side_effect=fake_popen_open_err):
+            rd2 = fio_runner.run_fio_from_params(
+                path="/dev/nvme0n1,/dev/nvme1n1,/dev/nvme2n1",
+                rw_mode="randrw", bs="16k", runtime_s=60, raw_device=True,
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], "/dev/nvme0n1,/dev/nvme1n1")
+        self.assertTrue(rd2.get("partial_ok"))
+        br2 = _fio_result("fio — Chauffe aléatoire mixte soutenue", rd2, 0.0, "/dev/nvme0n1,/dev/nvme1n1,/dev/nvme2n1", media="ssd")
+        split2 = _split_multidisk_fio(br2)
+        self.assertEqual([r.status for r in split2], ["ok", "ok", "error"])
+        self.assertEqual(split2[0].metrics.get("disk_temp_max_c"), 50.0)
+        self.assertEqual(split2[1].metrics.get("disk_temp_max_c"), 48.0)
+
+    def test_fio_filter_disks_and_html_distinguishes_ssd_and_hdd(self):
+        """filter_fio_disks sépare strictement SSD (NVMe+SATA) et HDD, et le rapport HTML affiche
+        deux tableaux et badges distincts Stockage SSD / NVMe vs Stockage HDD."""
+        import ast
+        from pathlib import Path
+        from exporters.html_report import export_html
+
+        fio_src = (Path(__file__).resolve().parent.parent / "ui/fio_page.py").read_text(encoding="utf-8")
+        tree = ast.parse(fio_src, filename="ui/fio_page.py")
+        fn_node = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "filter_fio_disks"), None)
+        self.assertIsNotNone(fn_node)
+        ns = {}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "ui/fio_page.py", "exec"), ns)
+        flt = ns["filter_fio_disks"]
+
+        disks = [
+            {"path": "/dev/nvme0n1", "tran": "nvme", "media": "SSD", "rota": False},
+            {"path": "/dev/sda", "tran": "sata", "media": "SSD", "rota": False},
+            {"path": "/dev/sdb", "tran": "sata", "media": "HDD", "rota": True},
+        ]
+        self.assertEqual([d["path"] for d in flt(disks, "nvme")], ["/dev/nvme0n1", "/dev/sda"])
+        self.assertEqual([d["path"] for d in flt(disks, "hdd")], ["/dev/sdb"])
+
+        ssd_res = BenchmarkResult(
+            name="fio — Chauffe aléatoire mixte soutenue (/dev/nvme0n1)",
+            category="Stockage SSD",
+            score=1450.0, unit="MiB/s", duration_s=60.0, raw_output="", status="ok",
+            metrics={"path": "/dev/nvme0n1", "media": "SSD", "profile_id": "heat_rand_mixed_1h", "lecture_MiB_s": 1450.0},
+        )
+        hdd_res = BenchmarkResult(
+            name="fio — Burn-in HDD 2h (/dev/sdb)",
+            category="Stockage HDD",
+            score=210.0, unit="MiB/s", duration_s=60.0, raw_output="", status="ok",
+            metrics={"path": "/dev/sdb", "media": "HDD", "profile_id": "hdd_burn_in_2h", "ecriture_MiB_s": 210.0},
+        )
+        html_path = export_html([ssd_res, hdd_res], self.tmp, {"system_name": "srv-mix"}, {})
+        doc = Path(html_path).read_text(encoding="utf-8")
+        self.assertIn("⚡ Résultats Stockage SSD / NVMe (fio)", doc)
+        self.assertIn("💽 Résultats Stockage HDD (fio)", doc)
+        self.assertIn("⚡ SSD / NVMe", doc)
+        self.assertIn("💽 HDD", doc)
+        self.assertIn('data-bucket="storage_ssd"', doc)
+        self.assertIn('data-bucket="storage_hdd"', doc)
+        self.assertIn("benchBucketFilters", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

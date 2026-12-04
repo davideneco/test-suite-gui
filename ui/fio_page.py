@@ -406,6 +406,34 @@ class _QueueResult(GObject.Object):
 # Page FIO principale
 # ─────────────────────────────────────────────────────────────────────────────
 
+def filter_fio_disks(all_disks: list, disk_filter) -> list:
+    """Filtre les disques entre l'onglet SSD/NVMe (`disk_filter='nvme'`) et l'onglet HDD (`disk_filter='hdd'`).
+
+    Utilise le champ `media` ('SSD' / 'HDD') ou `rota` (bool) fourni par `get_mounted_disks()`,
+    pour ne jamais mélanger SSD SATA/SAS avec des HDD mécaniques.
+    """
+    if not disk_filter:
+        return list(all_disks)
+    f = str(disk_filter).strip().lower()
+
+    def _is_hdd(d: dict) -> bool:
+        med = str(d.get("media") or "").strip().upper()
+        if med == "HDD":
+            return True
+        if med in ("SSD", "NVME"):
+            return False
+        if d.get("rota") is not None:
+            return bool(d.get("rota"))
+        tran = str(d.get("tran") or d.get("type") or "").strip().lower()
+        return tran != "nvme"
+
+    if f in ("nvme", "ssd"):
+        return [d for d in all_disks if not _is_hdd(d)]
+    if f == "hdd":
+        return [d for d in all_disks if _is_hdd(d) and d.get("path") != "/tmp"]
+    return list(all_disks)
+
+
 class FioPage(Gtk.Box):
 
     def __init__(self, win, disk_filter=None):
@@ -414,20 +442,18 @@ class FioPage(Gtk.Box):
         self.result = None
         self.worker = None
         all_disks = get_mounted_disks(max_age_s=15)      # relevé partagé entre les pages construites au démarrage
-        
-        if disk_filter == "nvme":
-            self._disks = [d for d in all_disks if str(d.get("tran", "")).lower() == "nvme" or str(d.get("type", "")).lower() == "nvme"]
-        elif disk_filter == "hdd":
-            self._disks = [d for d in all_disks if str(d.get("tran", "")).lower() != "nvme" and str(d.get("type", "")).lower() != "nvme" and d.get("path") != "/tmp"]
-        else:
-            self._disks = all_disks
+        self._disks = filter_fio_disks(all_disks, disk_filter)
 
         self._gui_w = {}
         self._disk_filter = disk_filter
         self._profile_tab = "perf"          # onglet de profils ouvert (classement par fonction)
         self._tab_buttons = {}
-        self._active_profile_name = "🏆 Suite Complète — Tous les tests Peak"
-        self._active_profile = get_profile("peak_suite_all")
+        if disk_filter == "hdd":
+            self._active_profile_name = "🔥 Burn-in HDD 2h"
+            self._active_profile = get_profile("hdd_burn_in_2h") or get_profile("peak_suite_all")
+        else:
+            self._active_profile_name = "🏆 Suite Complète — Tous les tests Peak"
+            self._active_profile = get_profile("peak_suite_all")
         # File de tests
         self._queue_jobs    = []
         self._queue_results = []
@@ -454,7 +480,10 @@ class FioPage(Gtk.Box):
         t_row = Gtk.Box(spacing=12)
         t_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         t_col.set_hexpand(True)
-        t1 = Gtk.Label(label="⚡ Stockage FIO — Peak Performance")
+        _title_txt = "💽 Stockage FIO — HDD" if self._disk_filter == "hdd" else (
+            "⚡ Stockage FIO — SSD / NVMe" if self._disk_filter == "nvme" else "⚡ Stockage FIO — Peak Performance"
+        )
+        t1 = Gtk.Label(label=_title_txt)
         t1.add_css_class("bench-title"); t1.set_halign(Gtk.Align.START)
         t2 = Gtk.Label(label="Sélectionnez un profil à gauche ou ajustez les paramètres ci-dessous")
         t2.add_css_class("bench-subtitle"); t2.set_halign(Gtk.Align.START)
@@ -1014,7 +1043,10 @@ class FioPage(Gtk.Box):
 
         grid = Gtk.Grid(); grid.set_column_spacing(16); grid.set_row_spacing(8)
 
-        lbl = Gtk.Label(label="Disques (NVMe/SATA) :"); lbl.add_css_class("param-label"); lbl.set_halign(Gtk.Align.END)
+        _lbl_txt = "Disques HDD :" if self._disk_filter == "hdd" else (
+            "Disques SSD / NVMe :" if self._disk_filter == "nvme" else "Disques (SSD / HDD) :"
+        )
+        lbl = Gtk.Label(label=_lbl_txt); lbl.add_css_class("param-label"); lbl.set_halign(Gtk.Align.END)
         
         self._disk_listbox = Gtk.ListBox()
         self._disk_listbox.set_selection_mode(Gtk.SelectionMode.NONE)
@@ -1148,7 +1180,7 @@ class FioPage(Gtk.Box):
         return "/tmp", False
 
     def _refresh_disks(self, _):
-        self._disks = get_mounted_disks()
+        self._disks = filter_fio_disks(get_mounted_disks(), self._disk_filter)
         
         # Remove all children
         while child := self._disk_listbox.get_first_child():
@@ -1167,7 +1199,8 @@ class FioPage(Gtk.Box):
             
         self._update_disk_info()
         n = len(self._disks); nm = sum(1 for d in self._disks if not d.get("mounted", True))
-        self.win._set_status(f"{n} NVMe détecté(s)" + (f" dont {nm} non monté(s)" if nm else ""))
+        kind_lbl = "HDD" if self._disk_filter == "hdd" else ("SSD / NVMe" if self._disk_filter == "nvme" else "disque(s)")
+        self.win._set_status(f"{n} {kind_lbl} détecté(s)" + (f" dont {nm} non monté(s)" if nm else ""))
 
     # ── Panneau GUI ───────────────────────────────────────────────────────────
 
@@ -1612,7 +1645,15 @@ class FioPage(Gtk.Box):
             self.win._set_status("Test fio arrêté")
             return False
 
-        if rd.get("status") in ("error", "skipped"):
+        met_raw = rd.get("metrics") if isinstance(rd.get("metrics"), dict) else {}
+        has_partial_data = bool(
+            rd.get("partial_ok")
+            or (isinstance(met_raw.get("jobs_details"), list) and len(met_raw.get("jobs_details")) > 1)
+            or (isinstance(rd.get("series"), dict) and len(rd.get("series", {}).get("t", [])) > 1)
+        )
+        is_err = rd.get("status") in ("error", "skipped")
+
+        if is_err and not has_partial_data:
             self._score_val.set_markup('<span foreground="#f38ba8" size="xx-large">ERR</span>')
             err = rd.get("error", "Erreur inconnue")
             self._score_unit.set_markup(f'<span foreground="#f38ba8" size="small">{GLib.markup_escape_text(str(err)[:80])}</span>')
@@ -1623,14 +1664,25 @@ class FioPage(Gtk.Box):
                 self.charts_panel.set_error(err)
             return False
 
-        score       = rd.get("score", 0)
+        score       = rd.get("score") or 0
         engine_used = rd.get("engine_used", "?")
-        self._score_val.set_markup(
-            f'<span foreground="#e879f9" weight="ultrabold">{score:.1f}</span>')
-        self._score_unit.set_markup(
-            f'<span foreground="#6c7086">MiB/s  ·  moteur : {engine_used}</span>')
-        self._progress.set_fraction(1.0)
-        self._progress.set_text("Terminé avec succès")
+        if is_err:
+            err_short = str(rd.get("error", "Erreur partielle"))[:70]
+            self._score_val.set_markup(
+                f'<span foreground="#f9e2af" weight="ultrabold">{score:.1f}</span>' if score else '<span foreground="#f9e2af" size="xx-large">PARTIEL</span>'
+            )
+            self._score_unit.set_markup(
+                f'<span foreground="#f9e2af">Erreur sur 1+ disque (données saines conservées) · {GLib.markup_escape_text(err_short)}</span>'
+            )
+            self._progress.set_fraction(1.0)
+            self._progress.set_text("Terminé avec erreur partielle (données conservées)")
+        else:
+            self._score_val.set_markup(
+                f'<span foreground="#e879f9" weight="ultrabold">{score:.1f}</span>')
+            self._score_unit.set_markup(
+                f'<span foreground="#6c7086">MiB/s  ·  moteur : {engine_used}</span>')
+            self._progress.set_fraction(1.0)
+            self._progress.set_text("Terminé avec succès")
 
         self._populate_metrics(rd.get("metrics", {}))
         self._log_buf.set_text(rd.get("raw", "")[:12000])
@@ -1676,35 +1728,65 @@ class FioPage(Gtk.Box):
             met["hardware_events"] = rd["hardware_events"]["events"]   # surveillance matérielle en direct
         if "series" in rd and "series" not in met:
             met["series"] = rd["series"]
-            
+
+        def _disk_media_cat(d_obj: dict) -> tuple:
+            med = str((d_obj or {}).get("media") or "").strip().upper()
+            if med not in ("SSD", "HDD"):
+                if (d_obj or {}).get("rota") is True or self._disk_filter == "hdd":
+                    med = "HDD"
+                elif self._disk_filter == "nvme" or (d_obj or {}).get("rota") is False:
+                    med = "SSD"
+            return med, (f"Stockage {med}" if med in ("SSD", "HDD") else "Stockage")
+
         results_to_save = []
         jobs_details = met.get("jobs_details", [])
         
         if len(jobs_details) > 1 and len(idxs) > 1:
             for i_disk, jm in enumerate(jobs_details):
-                try:
-                    job_index = int(jm.get("name", "").replace("job", ""))
-                    d_indiv = self._disks[idxs[job_index]]
-                except Exception:
-                    d_indiv = self._disks[idxs[i_disk]] if i_disk < len(idxs) else {}
-                    
+                d_indiv = {}
+                jm_file = str(jm.get("file") or "").strip()
+                if jm_file:
+                    d_indiv = next((self._disks[i] for i in idxs if self._disks[i].get("path") == jm_file or self._disks[i].get("dev") == jm_file), {})
+                if not d_indiv:
+                    try:
+                        job_index = int(str(jm.get("name", "")).replace("job", ""))
+                        d_indiv = self._disks[idxs[job_index]]
+                    except Exception:
+                        d_indiv = self._disks[idxs[i_disk]] if i_disk < len(idxs) else {}
+
+                jm_err = int(jm.get("error", 0) or 0)
+                jm_st = str(jm.get("status") or "").lower()
+                indiv_status = "error" if (jm_st == "error" or jm_err != 0) else "ok"
                 score_indiv = _disk_score(jm, met.get("mode"))
                 indiv_metrics = _disk_metrics(jm, _shared_obs(met, rd), i_disk == 0)
+                med_i, cat_i = _disk_media_cat(d_indiv)
+                if med_i:
+                    indiv_metrics["media"] = med_i
+                indiv_notes = ""
+                if indiv_status == "error":
+                    indiv_notes = str(jm.get("error_msg") or rd.get("error") or f"Erreur fio (code {jm_err})")[:500]
+                    indiv_metrics["erreur"] = indiv_notes
+                else:
+                    indiv_metrics.pop("erreur", None)
+                indiv_metrics.pop("status", None)
+                indiv_metrics.pop("error", None)
+                indiv_metrics.pop("error_msg", None)
                 indiv_br = BenchmarkResult(
-                    name=f"{getattr(self, '_current_result_name', 'Stockage fio')} ({d_indiv.get('dev', jm.get('name'))})",
-                    category="Stockage",
-                    score=round(score_indiv, 1),
+                    name=f"{getattr(self, '_current_result_name', 'Stockage fio')} ({d_indiv.get('dev', jm.get('file') or jm.get('name'))})",
+                    category=cat_i,
+                    score=round(score_indiv, 1) if (indiv_status == "ok" or score_indiv > 0) else None,
                     unit="MiB/s",
                     duration_s=rd.get("duration_s", 0),
-                    raw_output=rd.get("raw", "")[:8000],
-                    metrics=indiv_metrics, status="ok",
+                    raw_output=rd.get("raw", "")[:8000] if (i_disk == 0 or indiv_status == "error") else "",
+                    metrics=indiv_metrics, status=indiv_status,
+                    notes=indiv_notes,
                     command=str(indiv_metrics.get("command", "") or cmd_fio),
                     system_info={
                         **get_system_info(),
                         "disk_model":  d_indiv.get("model",""),
                         "disk_dev":    d_indiv.get("dev",""),
                         "disk_size":   d_indiv.get("size",""),
-                        "disk_type":   d_indiv.get("type","NVMe"),
+                        "disk_type":   d_indiv.get("type", med_i or "NVMe"),
                         "disk_serial": d_indiv.get("serial",""),
                         "disk_smart":  d_indiv.get("smart",""),
                         "test_params": str(test_params),
@@ -1716,20 +1798,26 @@ class FioPage(Gtk.Box):
                 
             self.result = results_to_save[0]
         else:
+            med_0, cat_0 = _disk_media_cat(disk_info)
+            if med_0:
+                met["media"] = med_0
+            if is_err and rd.get("error"):
+                met["erreur"] = rd["error"]
             self.result = BenchmarkResult(
-                name=getattr(self, "_current_result_name", "Stockage fio"), category="Stockage",
-                score=score, unit="MiB/s",
+                name=getattr(self, "_current_result_name", "Stockage fio"), category=cat_0,
+                score=score if (not is_err or score > 0) else None, unit="MiB/s",
                 duration_s=rd.get("duration_s", 0),
                 raw_output=rd.get("raw", "")[:8000],
                 metrics=met,
-                status="ok",
+                status="error" if is_err else "ok",
+                notes=str(rd.get("error", ""))[:500] if is_err else "",
                 command=cmd_fio,
                 system_info={
                     **get_system_info(),
                     "disk_model":  disk_info.get("model", ""),
                     "disk_dev":    disk_info.get("dev", ""),
                     "disk_size":   disk_info.get("size", ""),
-                    "disk_type":   disk_info.get("type", "NVMe"),
+                    "disk_type":   disk_info.get("type", med_0 or "NVMe"),
                     "disk_serial": disk_info.get("serial", ""),
                     "disk_smart":  disk_info.get("smart", ""),
                     "test_params": str(test_params),

@@ -395,108 +395,93 @@ def run_fio_from_params(
             try: os.remove(tf)
             except Exception: pass
 
-    # Arret volontaire
-    if rc == -99:
-        return {"error": "Arrete", "status": "stopped", "raw": ""}
-
-    if rc != 0:
-        # Fallback sync si engine indisponible
-        if engine != "sync" and ("invalid" in err.lower() or "not available" in err.lower()):
-            if cb: cb(15, f"Fallback sync…")
-            cmd_fb = [c.replace(f"--ioengine={engine}", "--ioengine=sync") for c in cmd]
-            cmd = cmd_fb                       # c'est cette commande-là qui a réellement tourné (enregistrée dans le résultat)
-            rc, out, err = _run_fio_popen(cmd_fb, timeout_s, _stop, cb, expected_runtime_s=runtime_s, target_path=path, series=series, on_series=on_series)
-            engine = "sync"
-            for p, tf in zip(paths, test_files):
-                if not (raw_device or p.startswith("/dev/")):
-                    try: os.remove(tf)
-                    except: pass
-        if rc == -99:
-            return {"error": "Arrete", "status": "stopped", "raw": ""}
-        if rc != 0:
-            err_msg = err or out or "fio a echoue"
-            if "failed opening blockdev" in err_msg or "Permission denied" in err_msg or "Device or resource busy" in err_msg or "filesetup" in err_msg:
-                err_msg = (
-                    f"Impossible d'exécuter fio sur le périphérique : {err_msg.strip()}\n\n"
-                    "💡 Causes possibles et solutions :\n"
-                    "1. Périphérique en cours d'utilisation : Si des partitions de ce disque NVMe sont montées ou utilisées par le système (OS, swap, RAID, LVM), Linux interdit l'accès brut en écriture pour éviter toute corruption de données. Sélectionnez un répertoire de montage au lieu du périphérique brut, ou démontez les partitions.\n"
-                    "2. Privilèges insuffisants : Les tests sur périphérique brut (/dev/...) nécessitent les privilèges root (sudo/pkexec)."
-                )
-            return {"error": err_msg, "status": "error", "raw": out + "\n" + err}
-
-    result = _parse_fio_output(out, rw_mode, bs, iodepth, numjobs, engine)
-    result["engine_used"] = engine
-    if isinstance(result.get("metrics"), dict):
-        result["metrics"]["command"] = shlex.join(str(c) for c in cmd)      # la VRAIE commande (le rapport ne la reconstruit plus)
+    def _attach_series_and_meta(res: dict, ser: dict, p_list: list, p_raw: str, used_cmd: list) -> None:
+        """Attache systématiquement commande, paramètres, bilan NVMe et séries thermiques/puissance par disque
+        (même en cas d'erreur partielle ou totale afin de ne jamais perdre les mesures collectées)."""
+        m = res.setdefault("metrics", {})
+        if not isinstance(m, dict):
+            return
+        m.setdefault("command", shlex.join(str(c) for c in used_cmd))
+        m.setdefault("mode", rw_mode)
+        m.setdefault("taille_bloc", bs)
+        m.setdefault("iodepth", iodepth)
+        m.setdefault("jobs", numjobs)
+        m.setdefault("moteur_io", engine)
         if runtime_s:
-            result["metrics"]["runtime_s"] = runtime_s
+            m.setdefault("runtime_s", runtime_s)
         if size_expr:
-            result["metrics"]["size"] = size_expr
+            m.setdefault("size", size_expr)
         elif size_mb and size_mb > 0:
-            result["metrics"]["size"] = f"{size_mb}M"
+            m.setdefault("size", f"{size_mb}M")
         if rw_mode in ("rw", "randrw", "readwrite") and rwmixread is not None:
-            result["metrics"]["rwmixread"] = rwmixread
-    _nvme_bilan(result, _h0, path)
-    if series and series.get("t"):
+            m.setdefault("rwmixread", rwmixread)
+        _nvme_bilan(res, _h0, p_raw)
+        if not (ser and ser.get("t")):
+            return
+
         def _has_pos(vals) -> bool:
             return isinstance(vals, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in vals)
 
-        def _short_dev(p: str) -> str:
-            p = (p or "").strip()
-            return os.path.basename(p) if p.startswith("/dev/") else (p or "disque")
+        def _short_dev(p_item: str) -> str:
+            p_item = (p_item or "").strip()
+            return os.path.basename(p_item) if p_item.startswith("/dev/") else (p_item or "disque")
 
-        clean_series = {"t": list(series.get("t", []))}
+        clean_series = {"t": list(ser.get("t", []))}
         series_labels = {}
-        multi_disk = len(paths) > 1
+        multi_disk = len(p_list) > 1
         if multi_disk:
-            for i_disk, p_dev in enumerate(paths):
+            for i_disk, p_dev in enumerate(p_list):
                 lbl_dev = _short_dev(p_dev)
-                st = series.get(f"ssd{i_disk}_temp")
-                sp = series.get(f"ssd{i_disk}_power")
+                st = ser.get(f"ssd{i_disk}_temp")
+                sp = ser.get(f"ssd{i_disk}_power")
                 if _has_pos(st):
                     clean_series[f"ssd{i_disk}_temp"] = st
                     series_labels[f"ssd{i_disk}_temp"] = f"{lbl_dev} — Température"
                 if _has_pos(sp):
                     clean_series[f"ssd{i_disk}_power"] = sp
                     series_labels[f"ssd{i_disk}_power"] = f"{lbl_dev} — Puissance"
-            # Repli sur disk_temp / disk_power si aucune série individuelle n'est positive
-            if not any(k.endswith("_temp") for k in clean_series) and _has_pos(series.get("disk_temp")):
-                clean_series["disk_temp"] = series["disk_temp"]
+            if not any(k.endswith("_temp") for k in clean_series) and _has_pos(ser.get("disk_temp")):
+                clean_series["disk_temp"] = ser["disk_temp"]
                 series_labels["disk_temp"] = "Disques — Température max"
-            if not any(k.endswith("_power") for k in clean_series) and _has_pos(series.get("disk_power")):
-                clean_series["disk_power"] = series["disk_power"]
+            if not any(k.endswith("_power") for k in clean_series) and _has_pos(ser.get("disk_power")):
+                clean_series["disk_power"] = ser["disk_power"]
                 series_labels["disk_power"] = "Disques — Puissance totale"
         else:
-            lbl_dev = _short_dev(paths[0] if paths else path)
-            if _has_pos(series.get("disk_temp")):
-                clean_series["disk_temp"] = series["disk_temp"]
+            lbl_dev = _short_dev(p_list[0] if p_list else p_raw)
+            if _has_pos(ser.get("disk_temp")):
+                clean_series["disk_temp"] = ser["disk_temp"]
                 series_labels["disk_temp"] = f"{lbl_dev} — Température"
-            if _has_pos(series.get("disk_power")):
-                clean_series["disk_power"] = series["disk_power"]
+            if _has_pos(ser.get("disk_power")):
+                clean_series["disk_power"] = ser["disk_power"]
                 series_labels["disk_power"] = f"{lbl_dev} — Puissance"
 
-        result["series"] = clean_series
-        temps = [v for v in series.get("disk_temp", []) if v > 0]
-        pwrs = [v for v in series.get("disk_power", []) if v > 0]
+        res["series"] = clean_series
+        temps = [v for v in ser.get("disk_temp", []) if v > 0]
+        pwrs = [v for v in ser.get("disk_power", []) if v > 0]
         if temps:
-            result.setdefault("metrics", {})["disk_temp_max_c"] = max(temps)
-            result["metrics"]["disk_temp_moy_c"] = round(sum(temps) / len(temps), 1)
+            m["disk_temp_max_c"] = max(temps)
+            m["disk_temp_moy_c"] = round(sum(temps) / len(temps), 1)
         if pwrs:
-            result.setdefault("metrics", {})["disk_power_max_w"] = max(pwrs)
-            result["metrics"]["disk_power_moy_w"] = round(sum(pwrs) / len(pwrs), 2)
+            m["disk_power_max_w"] = max(pwrs)
+            m["disk_power_moy_w"] = round(sum(pwrs) / len(pwrs), 2)
         if len(clean_series) > 1:
-            result.setdefault("metrics", {})["series"] = clean_series
+            m["series"] = clean_series
             if series_labels:
-                result["metrics"]["series_labels"] = series_labels
+                m["series_labels"] = series_labels
 
-        # Injecter la série individuelle propre dans chaque entrée jobs_details (pour les rapports par disque)
-        if "jobs_details" in result["metrics"]:
-            for i_disk, jm in enumerate(result["metrics"]["jobs_details"]):
-                p_dev = paths[i_disk] if i_disk < len(paths) else (jm.get("file") or path)
+        if "jobs_details" in m and isinstance(m["jobs_details"], list):
+            for i_disk, jm in enumerate(m["jobs_details"]):
+                if not isinstance(jm, dict):
+                    continue
+                p_dev = jm.get("file") or (p_list[i_disk] if i_disk < len(p_list) else p_raw)
+                # Retrouver l'index capteur correspondant au chemin du job
+                s_idx = i_disk
+                if p_dev in p_list:
+                    s_idx = p_list.index(p_dev)
                 lbl_dev = _short_dev(p_dev)
-                st = series.get(f"ssd{i_disk}_temp")
-                sp = series.get(f"ssd{i_disk}_power")
-                j_ser = {"t": list(series.get("t", []))}
+                st = ser.get(f"ssd{s_idx}_temp") if multi_disk else ser.get("disk_temp")
+                sp = ser.get(f"ssd{s_idx}_power") if multi_disk else ser.get("disk_power")
+                j_ser = {"t": list(ser.get("t", []))}
                 j_lbl = {}
                 if _has_pos(st):
                     j_ser["disk_temp"] = st
@@ -514,6 +499,134 @@ def run_fio_from_params(
                     jm["series"] = j_ser
                     jm["series_labels"] = j_lbl
 
+    def _format_fio_err(raw_err: str) -> str:
+        msg_e = raw_err or "fio a echoue"
+        if "failed opening blockdev" in msg_e or "Permission denied" in msg_e or "Device or resource busy" in msg_e or "filesetup" in msg_e:
+            return (
+                f"Impossible d'exécuter fio sur le périphérique : {msg_e.strip()}\n\n"
+                "💡 Causes possibles et solutions :\n"
+                "1. Périphérique en cours d'utilisation : Si des partitions de ce disque sont montées ou utilisées par le système (OS, swap, RAID, LVM), Linux interdit l'accès brut en écriture pour éviter toute corruption de données. Sélectionnez un répertoire de montage au lieu du périphérique brut, ou démontez les partitions.\n"
+                "2. Privilèges insuffisants : Les tests sur périphérique brut (/dev/...) nécessitent les privilèges root (sudo/pkexec)."
+            )
+        return msg_e
+
+    # Arret volontaire : on conserve malgré tout les séries thermiques déjà mesurées
+    if rc == -99:
+        stopped_res = {"error": "Arrete", "status": "stopped", "raw": out + ("\n" + err if err else "")}
+        _attach_series_and_meta(stopped_res, series, paths, path, cmd)
+        return stopped_res
+
+    if rc != 0:
+        # Fallback sync si engine indisponible
+        if engine != "sync" and ("invalid" in err.lower() or "not available" in err.lower()):
+            if cb: cb(15, "Fallback sync…")
+            cmd_fb = [c.replace(f"--ioengine={engine}", "--ioengine=sync") for c in cmd]
+            cmd = cmd_fb
+            series = {"t": [], "disk_temp": [], "disk_power": []}
+            rc, out, err = _run_fio_popen(cmd_fb, timeout_s, _stop, cb, expected_runtime_s=runtime_s, target_path=path, series=series, on_series=on_series)
+            engine = "sync"
+            for p, tf in zip(paths, test_files):
+                if not (raw_device or p.startswith("/dev/")):
+                    try: os.remove(tf)
+                    except Exception: pass
+        if rc == -99:
+            stopped_res = {"error": "Arrete", "status": "stopped", "raw": out + ("\n" + err if err else "")}
+            _attach_series_and_meta(stopped_res, series, paths, path, cmd)
+            return stopped_res
+        if rc != 0:
+            err_msg = _format_fio_err(err or out or "fio a echoue")
+            # 1) Tenter de parser le JSON fio même si rc != 0 : quand 1 disque parmi N échoue pendant la chauffe,
+            #    fio écrit quand même les stats complètes des autres disques + job["error"] sur le disque fautif.
+            parsed_partial = _parse_fio_output(out, rw_mode, bs, iodepth, numjobs, engine) if (out and "{" in out) else None
+            if parsed_partial and parsed_partial.get("status") == "ok" and isinstance(parsed_partial.get("metrics"), dict):
+                parsed_partial["engine_used"] = engine
+                parsed_partial["status"] = "error"
+                parsed_partial["error"] = err_msg
+                parsed_partial["raw"] = (out + "\n" + err).strip()
+                jds = parsed_partial["metrics"].get("jobs_details") or []
+                # Si un disque précis est cité dans stderr sans job["error"] renseigné, le marquer en erreur
+                err_low = (err or "").lower()
+                for jm in jds:
+                    f_j = str(jm.get("file") or "")
+                    if f_j and f_j.lower() in err_low and not jm.get("error"):
+                        jm["error"] = rc
+                        jm["status"] = "error"
+                        jm["error_msg"] = err.strip()[:300]
+                parsed_partial["partial_ok"] = any(j.get("status") == "ok" for j in jds)
+                _attach_series_and_meta(parsed_partial, series, paths, path, cmd)
+                if not keep_job_details:
+                    _drop_single_job_details(parsed_partial)
+                return parsed_partial
+
+            # 2) Multi-disques sans JSON (ex. 1 seul disque occupé / Permission denied dès l'ouverture) :
+            #    isoler le(s) disque(s) fautif(s) cités dans stderr et lancer fio sur les disques sains afin
+            #    de ne pas sacrifier la chauffe des autres disques.
+            if len(paths) > 1:
+                err_txt = f"{err}\n{out}"
+                failed_paths = [p for p in paths if p in err_txt]
+                healthy_paths = [p for p in paths if p not in failed_paths]
+                if failed_paths and healthy_paths:
+                    if cb:
+                        cb(16, f"⚠ Erreur sur {', '.join(failed_paths)} — poursuite sur {len(healthy_paths)} disque(s) sain(s)…")
+                    sub_res = run_fio_from_params(
+                        path=",".join(healthy_paths), rw_mode=rw_mode, bs=bs, size_mb=size_mb,
+                        runtime_s=runtime_s, iodepth=iodepth, numjobs=numjobs, direct=direct,
+                        io_engine=engine, rwmixread=rwmixread, raw_device=raw_device, loops=loops,
+                        bssplit=bssplit, random_distribution=random_distribution, blockalign=blockalign,
+                        size_expr=size_expr, ramp_time_s=ramp_time_s, fio_extra=fio_extra,
+                        cb=cb, stop_flag_fn=stop_flag_fn, on_series=on_series, keep_job_details=True,
+                    )
+                    sub_m = sub_res.setdefault("metrics", {})
+                    sub_jds = list(sub_m.get("jobs_details") or [])
+                    if not sub_jds and len(healthy_paths) == 1 and sub_res.get("status") == "ok":
+                        sub_jds = [{
+                            "name": "job0", "file": healthy_paths[0],
+                            "lecture_MiB_s": sub_m.get("lecture_MiB_s", 0.0),
+                            "ecriture_MiB_s": sub_m.get("ecriture_MiB_s", 0.0),
+                            "lecture_IOPS": sub_m.get("lecture_IOPS", 0.0),
+                            "ecriture_IOPS": sub_m.get("ecriture_IOPS", 0.0),
+                            "lat_lect_moy_ms": sub_m.get("lat_lect_moy_ms", 0.0),
+                            "lat_ecr_moy_ms": sub_m.get("lat_ecr_moy_ms", 0.0),
+                            "disk_temp_max_c": sub_m.get("disk_temp_max_c"),
+                            "disk_temp_moy_c": sub_m.get("disk_temp_moy_c"),
+                            "series": sub_m.get("series"),
+                            "series_labels": sub_m.get("series_labels"),
+                            "status": "ok", "error": 0, "error_msg": "",
+                        }]
+                    for fp in failed_paths:
+                        sub_jds.append({
+                            "name": f"job_err_{os.path.basename(fp)}", "file": fp,
+                            "lecture_MiB_s": 0.0, "ecriture_MiB_s": 0.0,
+                            "lecture_IOPS": 0.0, "ecriture_IOPS": 0.0,
+                            "lat_lect_moy_ms": 0.0, "lat_ecr_moy_ms": 0.0,
+                            "status": "error", "error": rc, "error_msg": err_msg,
+                        })
+                    sub_m["jobs_details"] = sub_jds
+                    sub_res["status"] = "error"
+                    sub_res["partial_ok"] = any(j.get("status") == "ok" for j in sub_jds)
+                    sub_res["error"] = f"Erreur sur {', '.join(failed_paths)} (les autres disques ont été testés) : {err_msg}"
+                    sub_res["raw"] = (f"[Disque(s) en erreur : {', '.join(failed_paths)}]\n{err}\n\n" + str(sub_res.get("raw", ""))).strip()
+                    return sub_res
+
+            # 3) Aucun JSON exploitable : conserver tout de même les séries de capteurs déjà collectées
+            err_res = {"error": err_msg, "status": "error", "raw": (out + "\n" + err).strip(), "engine_used": engine}
+            if len(paths) > 1 and series and series.get("t"):
+                err_res.setdefault("metrics", {})["jobs_details"] = [
+                    {
+                        "name": f"job{i_p}", "file": p_dev,
+                        "lecture_MiB_s": 0.0, "ecriture_MiB_s": 0.0,
+                        "lecture_IOPS": 0.0, "ecriture_IOPS": 0.0,
+                        "lat_lect_moy_ms": 0.0, "lat_ecr_moy_ms": 0.0,
+                        "status": "error", "error": rc, "error_msg": err_msg,
+                    }
+                    for i_p, p_dev in enumerate(paths)
+                ]
+            _attach_series_and_meta(err_res, series, paths, path, cmd)
+            return err_res
+
+    result = _parse_fio_output(out, rw_mode, bs, iodepth, numjobs, engine)
+    result["engine_used"] = engine
+    _attach_series_and_meta(result, series, paths, path, cmd)
     if not keep_job_details:
         _drop_single_job_details(result)
     return result
@@ -823,7 +936,9 @@ def _parse_fio_output(out: str, rw_mode: str, bs: str,
             j_w_bytes = job["write"].get("bw_bytes", job["write"].get("bw", 0) * 1024)
             j_r_bw = j_r_bytes / 1000000.0
             j_w_bw = j_w_bytes / 1000000.0
-            
+            j_err = int(job.get("error", 0) or 0)
+            j_errmsg = str(job.get("error_msg", "") or "").strip()
+
             name = job.get("jobname", "job")
             if name not in jobs_by_name:
                 jobs_by_name[name] = {
@@ -835,9 +950,11 @@ def _parse_fio_output(out: str, rw_mode: str, bs: str,
                     "ecriture_IOPS": 0.0,
                     "lat_lect_moy_ms_sum": 0.0,
                     "lat_ecr_moy_ms_sum": 0.0,
+                    "error": 0,
+                    "error_msg": "",
                     "count": 0
                 }
-            
+
             ref = jobs_by_name[name]
             ref["lecture_MiB_s"] += (round(j_r_bw, 1) if j_r_bw > 0 else 0)
             ref["ecriture_MiB_s"] += (round(j_w_bw, 1) if j_w_bw > 0 else 0)
@@ -845,8 +962,17 @@ def _parse_fio_output(out: str, rw_mode: str, bs: str,
             ref["ecriture_IOPS"] += round(job["write"]["iops"], 0)
             ref["lat_lect_moy_ms_sum"] += round(job["read"]["lat_ns"]["mean"] / 1e6, 3)
             ref["lat_ecr_moy_ms_sum"] += round(job["write"]["lat_ns"]["mean"] / 1e6, 3)
+            if j_err:
+                ref["error"] = j_err
+                if j_errmsg:
+                    ref["error_msg"] = j_errmsg
+                elif not ref["error_msg"]:
+                    try:
+                        ref["error_msg"] = os.strerror(j_err)
+                    except Exception:
+                        ref["error_msg"] = f"erreur fio code {j_err}"
             ref["count"] += 1
-            
+
         jobs_metrics = []
         for name, ref in jobs_by_name.items():
             cnt = ref["count"]
@@ -858,10 +984,14 @@ def _parse_fio_output(out: str, rw_mode: str, bs: str,
                 "lecture_IOPS": round(ref["lecture_IOPS"], 0),
                 "ecriture_IOPS": round(ref["ecriture_IOPS"], 0),
                 "lat_lect_moy_ms": round(ref["lat_lect_moy_ms_sum"] / cnt, 3) if cnt > 0 else 0,
-                "lat_ecr_moy_ms": round(ref["lat_ecr_moy_ms_sum"] / cnt, 3) if cnt > 0 else 0
+                "lat_ecr_moy_ms": round(ref["lat_ecr_moy_ms_sum"] / cnt, 3) if cnt > 0 else 0,
+                "status": "error" if ref["error"] else "ok",
+                "error": ref["error"],
             }
+            if ref["error_msg"]:
+                jm["error_msg"] = ref["error_msg"]
             jobs_metrics.append(jm)
-            
+
         metrics["jobs_details"] = jobs_metrics
         if total_r_bw > 0:
             metrics["lecture_MiB_s"]   = round(total_r_bw, 1)
@@ -1147,7 +1277,7 @@ _SHARED_META_KEYS = (
     "command", "mode", "rw_mode", "taille_bloc", "bs", "size", "size_mb", "runtime_s",
     "iodepth", "jobs", "numjobs", "moteur_io", "io_engine", "rwmixread",
     "bssplit", "random_distribution", "blockalign", "suite_tests", "suite_count",
-    "profile_id", "profile_name",
+    "profile_id", "profile_name", "media",
 )
 
 

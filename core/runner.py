@@ -19,6 +19,7 @@ données partielles du test interrompu.
 import inspect
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -168,7 +169,26 @@ def step_label(step: Dict) -> str:
 # Exécution d'une étape
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _fio_result(name: str, rd: dict, t0: float, path: str) -> BenchmarkResult:
+def _infer_storage_media(path: str = "", profile_id: str = "", name: str = "", hint: str = "") -> str:
+    """Déduit le type de média stockage ('SSD' ou 'HDD', ou '' si indéterminé) pour séparer les résultats."""
+    h = str(hint or "").strip().upper()
+    if h in ("SSD", "NVME"):
+        return "SSD"
+    if h == "HDD":
+        return "HDD"
+    pid = str(profile_id or "").lower()
+    nm = str(name or "").lower()
+    if pid.startswith("hdd_") or re.search(r"\bhdd\b", nm):
+        return "HDD"
+    if any(k in pid for k in ("nvme", "ssd")) or re.search(r"\b(nvme|ssd)\b", nm):
+        return "SSD"
+    parts = [p.strip() for p in str(path or "").split(",") if p.strip()]
+    if parts and all("/dev/nvme" in p for p in parts):
+        return "SSD"
+    return ""
+
+
+def _fio_result(name: str, rd: dict, t0: float, path: str, media: str = "", profile_id: str = "") -> BenchmarkResult:
     """Convertit le dict retourné par core.fio_runner en BenchmarkResult."""
     status = rd.get("status", "ok")
     if status not in ("ok", "skipped", "stopped"):
@@ -184,7 +204,11 @@ def _fio_result(name: str, rd: dict, t0: float, path: str) -> BenchmarkResult:
         # sortait en 1 au lieu de 2.
         m["hardware_fault_critical"] = rd["hardware_events"].get("critical_count", 0)
     m["path"] = path
-    br = BenchmarkResult(name=name, category="Stockage", score=rd.get("score"), unit=rd.get("unit", "MiB/s"),
+    med = _infer_storage_media(path=path, profile_id=profile_id or m.get("profile_id", ""), name=name, hint=media or m.get("media", ""))
+    if med:
+        m["media"] = med
+    cat = f"Stockage {med}" if med else "Stockage"
+    br = BenchmarkResult(name=name, category=cat, score=rd.get("score"), unit=rd.get("unit", "MiB/s"),
                          duration_s=rd.get("duration_s", time.time() - t0), raw_output=str(rd.get("raw", ""))[:8000],
                          metrics=m, status=status, command=str(m.get("command", "") or ""))
     if rd.get("error") and status == "error":
@@ -194,8 +218,8 @@ def _fio_result(name: str, rd: dict, t0: float, path: str) -> BenchmarkResult:
 
 def _split_multidisk_fio(br: BenchmarkResult) -> List[BenchmarkResult]:
     """Découpe un résultat FIO multi-disques en un BenchmarkResult par disque (débit, IOPS, latence et courbe
-    de température propres à chaque disque, aligné sur ui/fio_page.py)."""
-    if br.category != "Stockage" or br.status != "ok":
+    de température propres à chaque disque, y compris en cas d'erreur partielle sur un seul disque)."""
+    if not str(br.category or "").startswith("Stockage"):
         return [br]
     m = br.metrics or {}
     jobs_details = m.get("jobs_details")
@@ -221,18 +245,46 @@ def _split_multidisk_fio(br: BenchmarkResult) -> List[BenchmarkResult]:
             indiv_m["profile_id"] = m["profile_id"]
         if m.get("hardware_fault_critical") and i_disk == 0:
             indiv_m["hardware_fault_critical"] = m["hardware_fault_critical"]
+
+        jm_err = int(jm.get("error", 0) or 0)
+        jm_status = str(jm.get("status") or "").lower()
+        if jm_status == "error" or jm_err != 0:
+            indiv_status = "error"
+            indiv_note = str(jm.get("error_msg") or br.notes or f"Erreur fio (code {jm_err}) sur {dev_path}")[:500]
+            indiv_m["erreur"] = indiv_note
+        elif br.status == "stopped":
+            indiv_status = "stopped"
+            indiv_note = br.notes
+        else:
+            indiv_status = "ok"
+            indiv_note = ""
+            indiv_m.pop("erreur", None)
+        indiv_m.pop("status", None)
+        indiv_m.pop("error", None)
+        indiv_m.pop("error_msg", None)
+
+        med_indiv = _infer_storage_media(
+            path=dev_path,
+            profile_id=str(m.get("profile_id") or ""),
+            name=br.name,
+            hint=str(indiv_m.get("media") or m.get("media") or ""),
+        )
+        if med_indiv:
+            indiv_m["media"] = med_indiv
+        cat_indiv = f"Stockage {med_indiv}" if med_indiv else br.category
+
         score_indiv = _disk_score(jm, mode)
         out.append(BenchmarkResult(
             name=f"{br.name} ({dev_path})",
-            category=br.category,
-            score=round(score_indiv, 1),
+            category=cat_indiv,
+            score=round(score_indiv, 1) if (indiv_status != "error" or score_indiv > 0) else None,
             unit=br.unit or "MiB/s",
             duration_s=br.duration_s,
-            raw_output=br.raw_output if i_disk == 0 else "",
+            raw_output=br.raw_output if (i_disk == 0 or indiv_status == "error") else "",
             metrics=indiv_m,
-            status=br.status,
+            status=indiv_status,
             timestamp=br.timestamp,
-            notes=br.notes,
+            notes=indiv_note,
             command=str(indiv_m.get("command", "") or br.command or ""),
         ))
     return out or [br]
@@ -329,7 +381,7 @@ def _run_step_inner(step: Dict, cb: Optional[Callable] = None, series_cb: Option
                 if raw:
                     params["direct"] = True
                 rd = run_fio_from_params(cb=cb, stop_flag_fn=stop, on_series=series_cb, **params)
-            br = _fio_result(name, rd, t0, path)
+            br = _fio_result(name, rd, t0, path, media=str(step.get("media") or ""), profile_id=str(step["fio"]))
             br.metrics["profile_id"] = step["fio"]      # permet aux règles du verdict de reconnaître le profil (ex. OCP)
             return br
 

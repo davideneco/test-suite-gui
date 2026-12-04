@@ -298,41 +298,62 @@ class SequencePage(Gtk.Box):
         prof_frame.set_child(prof_box)
         self.append(prof_frame)
 
-        # Options matérielles (grille à 2 colonnes : multi-disques + multi-GPU + pause + arrêt panne)
+        # Options matérielles (grille à 2 colonnes : SSD/NVMe et HDD séparés + multi-GPU + pause + arrêt panne)
         grid = Gtk.Grid(column_spacing=14, row_spacing=6)
         lbl = lambda t: self._label(t)
-        disk_head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        disk_head.append(lbl("Disques de test (fio) :"))
-        self._disk_all_btn = Gtk.Button(label="Tout cocher")
-        self._disk_all_btn.add_css_class("flat")
-        self._disk_all_btn.set_halign(Gtk.Align.END)
-        self._disk_all_btn.set_visible(False)
-        self._disk_all_btn.connect("clicked", self._on_toggle_all_disks)
-        disk_head.append(self._disk_all_btn)
-        grid.attach(disk_head, 0, 0, 1, 1)
+        ssd_head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        ssd_head.append(lbl("⚡ Disques SSD / NVMe :"))
+        self._ssd_all_btn = Gtk.Button(label="Tout cocher")
+        self._ssd_all_btn.add_css_class("flat")
+        self._ssd_all_btn.set_halign(Gtk.Align.END)
+        self._ssd_all_btn.set_visible(False)
+        self._ssd_all_btn.connect("clicked", lambda *_: self._on_toggle_media_disks("SSD"))
+        ssd_head.append(self._ssd_all_btn)
+        self._disk_all_btn = self._ssd_all_btn
+        grid.attach(ssd_head, 0, 0, 1, 1)
 
-        self._disk_box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=8, row_spacing=2)
-        self._disk_box.append(Gtk.Label(label="détection…"))
-        disk_sc = Gtk.ScrolledWindow()
-        disk_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        disk_sc.set_max_content_height(72); disk_sc.set_propagate_natural_height(True)
-        disk_sc.set_hexpand(True); disk_sc.set_child(self._disk_box)
-        grid.attach(disk_sc, 1, 0, 1, 1)
+        self._ssd_box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=8, row_spacing=2)
+        self._ssd_box.append(Gtk.Label(label="détection…"))
+        self._disk_box = self._ssd_box
+        ssd_sc = Gtk.ScrolledWindow()
+        ssd_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        ssd_sc.set_max_content_height(72); ssd_sc.set_propagate_natural_height(True)
+        ssd_sc.set_hexpand(True); ssd_sc.set_child(self._ssd_box)
+        grid.attach(ssd_sc, 1, 0, 1, 1)
 
-        grid.attach(lbl("GPU à tester :"), 2, 0, 1, 1)
+        hdd_head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        hdd_head.append(lbl("💽 Disques HDD :"))
+        self._hdd_all_btn = Gtk.Button(label="Tout cocher")
+        self._hdd_all_btn.add_css_class("flat")
+        self._hdd_all_btn.set_halign(Gtk.Align.END)
+        self._hdd_all_btn.set_visible(False)
+        self._hdd_all_btn.connect("clicked", lambda *_: self._on_toggle_media_disks("HDD"))
+        hdd_head.append(self._hdd_all_btn)
+        grid.attach(hdd_head, 2, 0, 1, 1)
+
+        self._hdd_box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=8, row_spacing=2)
+        self._hdd_box.append(Gtk.Label(label="détection…"))
+        hdd_sc = Gtk.ScrolledWindow()
+        hdd_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        hdd_sc.set_max_content_height(72); hdd_sc.set_propagate_natural_height(True)
+        hdd_sc.set_hexpand(True); hdd_sc.set_child(self._hdd_box)
+        grid.attach(hdd_sc, 3, 0, 1, 1)
+
+        grid.attach(lbl("GPU à tester :"), 0, 1, 1, 1)
         self._gpu_box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=8, row_spacing=2)
         self._gpu_box.append(Gtk.Label(label="détection…"))
-        grid.attach(self._gpu_box, 3, 0, 1, 1)
+        grid.attach(self._gpu_box, 1, 1, 1, 1)
 
-        grid.attach(lbl("Pause entre blocs (s) :"), 0, 1, 1, 1)
+        grid.attach(lbl("Pause entre blocs (s) :"), 2, 1, 1, 1)
         self._cool = Gtk.SpinButton.new_with_range(0, 3600, 10); self._cool.set_value(60)
         self._cool.set_halign(Gtk.Align.START)
-        grid.attach(self._cool, 1, 1, 1, 1)
+        grid.attach(self._cool, 3, 1, 1, 1)
+
         self._stop_fault = Gtk.CheckButton(label="Arrêter si panne matérielle critique")
         self._stop_fault.set_active(True)
-        grid.attach(self._stop_fault, 2, 1, 2, 1)
+        grid.attach(self._stop_fault, 0, 2, 2, 1)
 
-        grid.attach(lbl("Comparer à une référence :"), 0, 2, 1, 1)
+        grid.attach(lbl("Comparer à une référence :"), 2, 2, 1, 1)
         ref_row = Gtk.Box(spacing=6)
         self._ref_dd = Gtk.DropDown(model=Gtk.StringList.new(["Aucune (règles universelles)"]))
         self._ref_dd.set_hexpand(True)
@@ -343,7 +364,7 @@ class SequencePage(Gtk.Box):
         btn_ref_reload.set_tooltip_text("Actualiser la liste des références enregistrées")
         btn_ref_reload.connect("clicked", lambda *_: self._refresh_references())
         ref_row.append(btn_ref_reload)
-        grid.attach(ref_row, 1, 2, 3, 1)
+        grid.attach(ref_row, 3, 2, 1, 1)
         self._refresh_references()
         self.append(grid)
 
@@ -469,10 +490,12 @@ class SequencePage(Gtk.Box):
         self._disks = disks
         self._gpu_tools = gpu_tools
 
-        child = self._disk_box.get_first_child()
-        while child:
-            nxt = child.get_next_sibling(); self._disk_box.remove(child); child = nxt
+        for box_w in (self._ssd_box, self._hdd_box):
+            child = box_w.get_first_child()
+            while child:
+                nxt = child.get_next_sibling(); box_w.remove(child); child = nxt
         self._disk_checks = []
+        ssd_checks, hdd_checks = [], []
         for i, d in enumerate(disks):
             lbl_txt = d.get("label", d.get("path", "?"))
             chk = Gtk.CheckButton(label=lbl_txt)
@@ -484,8 +507,18 @@ class SequencePage(Gtk.Box):
                 chk.set_active(True)
             chk.connect("toggled", self._on_disk_toggled)
             self._disk_checks.append(chk)
-            self._disk_box.append(chk)
-        self._disk_all_btn.set_visible(len(self._disk_checks) >= 2)
+            if chk._disk_media == "HDD":
+                hdd_checks.append(chk)
+                self._hdd_box.append(chk)
+            else:
+                ssd_checks.append(chk)
+                self._ssd_box.append(chk)
+        if not ssd_checks:
+            self._ssd_box.append(Gtk.Label(label="aucun SSD / NVMe détecté"))
+        if not hdd_checks:
+            self._hdd_box.append(Gtk.Label(label="aucun HDD détecté"))
+        self._ssd_all_btn.set_visible(len(ssd_checks) >= 2)
+        self._hdd_all_btn.set_visible(len(hdd_checks) >= 2)
 
         child = self._gpu_box.get_first_child()
         while child:
@@ -567,18 +600,26 @@ class SequencePage(Gtk.Box):
             )
         return False
 
-    def _on_toggle_all_disks(self, *_):
-        if not self._disk_checks:
+    def _on_toggle_media_disks(self, media: str):
+        target = [
+            c for c in self._disk_checks
+            if (getattr(c, "_disk_media", "SSD") == "HDD") == (media == "HDD")
+        ]
+        if not target:
             return
-        all_checked = all(c.get_active() for c in self._disk_checks)
+        all_checked = all(c.get_active() for c in target)
         self._bulk_disk_toggle = True
         try:
-            for c in self._disk_checks:
+            for c in target:
                 c.set_active(not all_checked)
         finally:
             self._bulk_disk_toggle = False
-        self._disk_all_btn.set_label("Tout cocher" if all_checked else "Tout décocher")
+        btn = self._hdd_all_btn if media == "HDD" else self._ssd_all_btn
+        btn.set_label("Tout cocher" if all_checked else "Tout décocher")
         self._on_disk_toggled()
+
+    def _on_toggle_all_disks(self, *_):
+        self._on_toggle_media_disks("SSD")
 
     def _on_disk_toggled(self, *_):
         if self._bulk_disk_toggle:

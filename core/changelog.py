@@ -2,6 +2,17 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.33 — conservation des données FIO en cas d’erreur partielle &amp; séparation SSD / HDD (UI et rapport HTML) :</b> "
+    "(1) <b>Données et températures conservées sur erreur partielle (<tt>core/fio_runner.py</tt>, <tt>core/runner.py</tt>, <tt>ui/fio_page.py</tt>) :</b> "
+    "lorsqu’un disque parmi plusieurs échoue pendant un test <tt>fio</tt> multi-disques, les séries de températures, les débits, IOPS et latences des disques sains ne sont plus perdus. "
+    "Le JSON partiel de <tt>fio</tt> est analysé même si le code retour est non nul, et si <tt>fio</tt> s’arrête à l’ouverture d’un seul disque (ex. <tt>Device or resource busy</tt>), "
+    "le disque en cause est automatiquement isolé et le test est relancé sur les disques sains afin que seul le disque défaillant soit marqué <b>ERR</b>. "
+    "(2) <b>Séparation stricte SSD / NVMe vs HDD (<tt>ui/fio_page.py</tt>, <tt>ui/sequence_page.py</tt>, <tt>core/benchmarks.py</tt>) :</b> "
+    "les pages FIO classiques filtrent désormais strictement par type de média (NVMe/SSD SATA-SAS d’un côté, HDD rotatifs de l’autre, y compris après rafraîchissement), "
+    "et l’onglet <b>Séquence automatique</b> affiche deux zones distinctes <i>Disques SSD / NVMe</i> et <i>Disques HDD</i>. "
+    "(3) <b>Distinction SSD vs HDD dans le rapport HTML (<tt>exporters/html_report.py</tt>) :</b> "
+    "tableaux et cartes de synthèse séparés (<i>Stockage SSD / NVMe</i> et <i>Stockage HDD</i>), badges visuels, filtres rapides dans <i>Résultats détaillés</i> "
+    "et préfixes <tt>[SSD]</tt> / <tt>[HDD]</tt> dans le sélecteur de graphiques (compatible avec les rapports existants via <tt>--optimize-html</tt>).",
     "<b>Version 1.0.32 — arrêt volontaire d’un test CPU/RAM affiché comme arrêté (et non plus en erreur) :</b> "
     "dans la page <b>CPU + RAM</b> (<tt>ui/stress_page.py</tt>), <tt>StressPage._on_done()</tt> ne distinguait que "
     "<tt>status == \"ok\"</tt> et basculait tout autre statut (<tt>stopped</tt>, <tt>skipped</tt>) sur l’affichage rouge <b>ERR / Erreur</b>. "
