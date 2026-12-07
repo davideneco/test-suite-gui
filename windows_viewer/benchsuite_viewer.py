@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VIEWER_VERSION = "1.0.34"
+VIEWER_VERSION = "1.0.35"
 DB_SCHEMA_VERSION = 1
 IGNORED_FILES = {"benchsuite.db", "benchsuite.db-wal", "benchsuite.db-shm", "benchsuite.db-journal"}
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
@@ -153,6 +153,53 @@ def _is_benchsuite_report_json(data: Any) -> bool:
     )
 
 
+_HTML_PAYLOAD_RE = re.compile(rb'<script[^>]*\bid=["\']payload["\'][^>]*>(.*?)</script>', re.DOTALL | re.IGNORECASE)
+
+
+def _extract_payload_from_html(raw_bytes: bytes) -> Optional[bytes]:
+    """Extrait le JSON embarqué (<script id="payload">) d'un rapport HTML BenchSuite."""
+    m = _HTML_PAYLOAD_RE.search(raw_bytes)
+    if not m:
+        return None
+    inner = m.group(1).strip()
+    if not inner:
+        return None
+    return inner.replace(b"<\\/", b"</")
+
+
+def _norm_dir(dir_rel: Optional[str]) -> str:
+    """Normalise un chemin relatif de dossier ('.' pour la racine, POSIX sans slash final)."""
+    d = str(dir_rel or ".").replace("\\", "/").strip("/")
+    return d or "."
+
+
+def _match_folder(dir_rel: Optional[str], folder: str, include_subfolders: bool = True) -> bool:
+    """Indique si `dir_rel` correspond au dossier `folder` (avec ou sans ses sous-dossiers)."""
+    f = str(folder or "").replace("\\", "/").strip("/")
+    if not f:
+        return True
+    d = _norm_dir(dir_rel)
+    if f == ".":
+        return d == "."
+    if include_subfolders:
+        return d == f or d.startswith(f + "/")
+    return d == f
+
+
+def _folder_sort_key(path: str) -> Tuple:
+    """Clé de tri hiérarchique naturel pour les dossiers ('.' d'abord, puis arbre par segments)."""
+    if path == ".":
+        return (0,)
+    parts = []
+    for seg in path.split("/"):
+        toks = tuple(
+            (0, int(tok)) if tok.isdigit() else (1, tok.lower())
+            for tok in re.split(r"(\d+)", seg) if tok
+        )
+        parts.append(toks)
+    return (1, tuple(parts))
+
+
 def _extract_gpu_metrics(data: dict) -> Dict[str, Any]:
     """Extrait les métriques GPU/thermiques clés en tolérant les anciens schémas."""
     snap = ((data.get("system") or {}).get("snapshot_at_start") or {})
@@ -199,10 +246,11 @@ def _extract_gpu_metrics(data: dict) -> Dict[str, Any]:
     }
 
 
-def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes) -> Optional[Dict[str, Any]]:
-    """Parse un rapport JSON BenchSuite et extrait les champs indexables en SQLite."""
+def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_bytes: Optional[bytes] = None) -> Optional[Dict[str, Any]]:
+    """Parse un rapport JSON BenchSuite (ou payload extrait d'un HTML) et extrait les champs SQLite."""
+    src_bytes = payload_bytes if payload_bytes is not None else raw_bytes
     try:
-        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        data = json.loads(src_bytes.decode("utf-8", errors="replace"))
     except Exception:
         return None
     if not _is_benchsuite_report_json(data):
@@ -464,6 +512,10 @@ class BenchSuiteDB:
         updated_files = 0
         skipped_corrupt = []
 
+        # Traiter les .json avant les .html afin de donner toujours priorité au .json s'il existe
+        discovered_files.sort(key=lambda p: (0 if p.suffix.lower() == ".json" else 1, str(p)))
+        json_report_stems = set()
+
         with self._lock, self._connect() as conn:
             existing_reports = {
                 row["rel_path"]: (row["id"], row["file_size"], row["mtime"])
@@ -473,6 +525,69 @@ class BenchSuiteDB:
                 row["rel_path"]: (row["id"], row["size"], row["mtime"], row["kind"])
                 for row in conn.execute("SELECT id, rel_path, size, mtime, kind FROM files")
             }
+
+            def _upsert_report(rel_p: str, rec: Dict[str, Any]) -> None:
+                conn.execute(
+                    """
+                    INSERT INTO reports (
+                        rel_path, dir_rel_path, file_name, file_size, mtime, sha1,
+                        exported_at, benchsuite_version, system_name, model, serial, order_no,
+                        operator, client, ambient_temp, fan_speed, verdict_status, verdict_label,
+                        critical_faults_count, warn_faults_count, bench_count, ok_count,
+                        failed_count, stopped_count, skipped_count, cpu_model, ram_total_gb,
+                        os_info, gpu_count, gpu_temp_max_c, gpu_hotspot_max_c, throttle_detected,
+                        pcie_anomalies_count, inventory_diffs_count, incomplete_sections_count,
+                        alerts_summary
+                    ) VALUES (
+                        :rel_path, :dir_rel_path, :file_name, :file_size, :mtime, :sha1,
+                        :exported_at, :benchsuite_version, :system_name, :model, :serial, :order_no,
+                        :operator, :client, :ambient_temp, :fan_speed, :verdict_status, :verdict_label,
+                        :critical_faults_count, :warn_faults_count, :bench_count, :ok_count,
+                        :failed_count, :stopped_count, :skipped_count, :cpu_model, :ram_total_gb,
+                        :os_info, :gpu_count, :gpu_temp_max_c, :gpu_hotspot_max_c, :throttle_detected,
+                        :pcie_anomalies_count, :inventory_diffs_count, :incomplete_sections_count,
+                        :alerts_summary
+                    )
+                    ON CONFLICT(rel_path) DO UPDATE SET
+                        dir_rel_path=excluded.dir_rel_path, file_name=excluded.file_name,
+                        file_size=excluded.file_size, mtime=excluded.mtime, sha1=excluded.sha1,
+                        exported_at=excluded.exported_at, benchsuite_version=excluded.benchsuite_version,
+                        system_name=excluded.system_name, model=excluded.model, serial=excluded.serial,
+                        order_no=excluded.order_no, operator=excluded.operator, client=excluded.client,
+                        ambient_temp=excluded.ambient_temp, fan_speed=excluded.fan_speed,
+                        verdict_status=excluded.verdict_status, verdict_label=excluded.verdict_label,
+                        critical_faults_count=excluded.critical_faults_count,
+                        warn_faults_count=excluded.warn_faults_count, bench_count=excluded.bench_count,
+                        ok_count=excluded.ok_count, failed_count=excluded.failed_count,
+                        stopped_count=excluded.stopped_count, skipped_count=excluded.skipped_count,
+                        cpu_model=excluded.cpu_model, ram_total_gb=excluded.ram_total_gb,
+                        os_info=excluded.os_info, gpu_count=excluded.gpu_count,
+                        gpu_temp_max_c=excluded.gpu_temp_max_c,
+                        gpu_hotspot_max_c=excluded.gpu_hotspot_max_c,
+                        throttle_detected=excluded.throttle_detected,
+                        pcie_anomalies_count=excluded.pcie_anomalies_count,
+                        inventory_diffs_count=excluded.inventory_diffs_count,
+                        incomplete_sections_count=excluded.incomplete_sections_count,
+                        alerts_summary=excluded.alerts_summary
+                    """,
+                    rec,
+                )
+                rid = conn.execute("SELECT id FROM reports WHERE rel_path = ?", (rel_p,)).fetchone()["id"]
+                conn.execute("DELETE FROM benchmarks WHERE report_id = ?", (rid,))
+                for b in rec["benchmarks"]:
+                    conn.execute(
+                        """
+                        INSERT INTO benchmarks (
+                            report_id, bench_name, category, status, score, unit,
+                            duration_s, timestamp, notes, command, fault_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rid, b["bench_name"], b["category"], b["status"], b["score"],
+                            b["unit"], b["duration_s"], b["timestamp"], b["notes"],
+                            b["command"], b["fault_count"],
+                        ),
+                    )
 
             for p in discovered_files:
                 try:
@@ -489,7 +604,21 @@ class BenchSuiteDB:
                 same_file = bool(file_cached and file_cached[1] == st.st_size and abs(file_cached[2] - st.st_mtime) < 1e-6)
                 same_rep = bool(rep_cached and rep_cached[1] == st.st_size and abs(rep_cached[2] - st.st_mtime) < 1e-6)
 
-                if same_file and (ext != ".json" or same_rep or file_cached[3] != "report_json"):
+                if ext == ".json":
+                    if same_file and (same_rep or file_cached[3] != "report_json"):
+                        if file_cached and file_cached[3] == "report_json":
+                            json_report_stems.add((dir_rel, p.stem))
+                        continue
+                elif ext in (".html", ".htm"):
+                    has_json_sib = (dir_rel, p.stem) in json_report_stems
+                    if has_json_sib and rep_cached:
+                        conn.execute("DELETE FROM reports WHERE rel_path = ?", (rel,))
+                        existing_reports.pop(rel, None)
+                    sib_json_rel = f"{p.stem}.json" if dir_rel == "." else f"{dir_rel}/{p.stem}.json"
+                    sib_was_rep_and_removed = (not has_json_sib) and (sib_json_rel in existing_reports)
+                    if same_file and not sib_was_rep_and_removed and (has_json_sib or same_rep or not rep_cached):
+                        continue
+                elif same_file:
                     continue
 
                 is_rep = None
@@ -502,72 +631,23 @@ class BenchSuiteDB:
                     rec = _extract_report_summary(p, self.root_dir, raw) if raw else None
                     if rec is not None:
                         is_rep = True
+                        json_report_stems.add((dir_rel, p.stem))
                         updated_reports += 1
-                        conn.execute(
-                            """
-                            INSERT INTO reports (
-                                rel_path, dir_rel_path, file_name, file_size, mtime, sha1,
-                                exported_at, benchsuite_version, system_name, model, serial, order_no,
-                                operator, client, ambient_temp, fan_speed, verdict_status, verdict_label,
-                                critical_faults_count, warn_faults_count, bench_count, ok_count,
-                                failed_count, stopped_count, skipped_count, cpu_model, ram_total_gb,
-                                os_info, gpu_count, gpu_temp_max_c, gpu_hotspot_max_c, throttle_detected,
-                                pcie_anomalies_count, inventory_diffs_count, incomplete_sections_count,
-                                alerts_summary
-                            ) VALUES (
-                                :rel_path, :dir_rel_path, :file_name, :file_size, :mtime, :sha1,
-                                :exported_at, :benchsuite_version, :system_name, :model, :serial, :order_no,
-                                :operator, :client, :ambient_temp, :fan_speed, :verdict_status, :verdict_label,
-                                :critical_faults_count, :warn_faults_count, :bench_count, :ok_count,
-                                :failed_count, :stopped_count, :skipped_count, :cpu_model, :ram_total_gb,
-                                :os_info, :gpu_count, :gpu_temp_max_c, :gpu_hotspot_max_c, :throttle_detected,
-                                :pcie_anomalies_count, :inventory_diffs_count, :incomplete_sections_count,
-                                :alerts_summary
-                            )
-                            ON CONFLICT(rel_path) DO UPDATE SET
-                                dir_rel_path=excluded.dir_rel_path, file_name=excluded.file_name,
-                                file_size=excluded.file_size, mtime=excluded.mtime, sha1=excluded.sha1,
-                                exported_at=excluded.exported_at, benchsuite_version=excluded.benchsuite_version,
-                                system_name=excluded.system_name, model=excluded.model, serial=excluded.serial,
-                                order_no=excluded.order_no, operator=excluded.operator, client=excluded.client,
-                                ambient_temp=excluded.ambient_temp, fan_speed=excluded.fan_speed,
-                                verdict_status=excluded.verdict_status, verdict_label=excluded.verdict_label,
-                                critical_faults_count=excluded.critical_faults_count,
-                                warn_faults_count=excluded.warn_faults_count, bench_count=excluded.bench_count,
-                                ok_count=excluded.ok_count, failed_count=excluded.failed_count,
-                                stopped_count=excluded.stopped_count, skipped_count=excluded.skipped_count,
-                                cpu_model=excluded.cpu_model, ram_total_gb=excluded.ram_total_gb,
-                                os_info=excluded.os_info, gpu_count=excluded.gpu_count,
-                                gpu_temp_max_c=excluded.gpu_temp_max_c,
-                                gpu_hotspot_max_c=excluded.gpu_hotspot_max_c,
-                                throttle_detected=excluded.throttle_detected,
-                                pcie_anomalies_count=excluded.pcie_anomalies_count,
-                                inventory_diffs_count=excluded.inventory_diffs_count,
-                                incomplete_sections_count=excluded.incomplete_sections_count,
-                                alerts_summary=excluded.alerts_summary
-                            """,
-                            rec,
-                        )
-                        rid = conn.execute("SELECT id FROM reports WHERE rel_path = ?", (rel,)).fetchone()["id"]
-                        conn.execute("DELETE FROM benchmarks WHERE report_id = ?", (rid,))
-                        for b in rec["benchmarks"]:
-                            conn.execute(
-                                """
-                                INSERT INTO benchmarks (
-                                    report_id, bench_name, category, status, score, unit,
-                                    duration_s, timestamp, notes, command, fault_count
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    rid, b["bench_name"], b["category"], b["status"], b["score"],
-                                    b["unit"], b["duration_s"], b["timestamp"], b["notes"],
-                                    b["command"], b["fault_count"],
-                                ),
-                            )
+                        _upsert_report(rel, rec)
                     else:
                         is_rep = False
                         if p.name.lower().startswith("benchsuite_report"):
                             skipped_corrupt.append(rel)
+                elif ext in (".html", ".htm") and (dir_rel, p.stem) not in json_report_stems and st.st_size <= 150_000_000:
+                    try:
+                        raw = p.read_bytes()
+                    except OSError:
+                        raw = b""
+                    payload_bytes = _extract_payload_from_html(raw) if raw else None
+                    rec = _extract_report_summary(p, self.root_dir, raw, payload_bytes=payload_bytes) if payload_bytes else None
+                    if rec is not None:
+                        updated_reports += 1
+                        _upsert_report(rel, rec)
 
                 kind = _classify_file(p, is_report_json=is_rep)
                 if kind == "dmesg":
@@ -712,8 +792,89 @@ class BenchSuiteDB:
                 out.setdefault(mkey, []).append(f)
         return out
 
-    def get_overview(self, q: str = "", verdict: str = "", anomaly: str = "") -> Dict[str, Any]:
-        """Retourne les KPI, chaque rapport individuel (1 ligne = 1 rapport), et tous les fichiers du dossier."""
+    def _build_folders_summary(
+        self,
+        reports: List[Dict[str, Any]],
+        files: List[Dict[str, Any]],
+        include_subfolders: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Construit la liste hiérarchique des dossiers présents et leurs indicateurs matériels."""
+        all_dirs = set()
+        direct_reports: Dict[str, int] = {}
+        direct_files: Dict[str, int] = {}
+
+        def _add_ancestors(d: str) -> None:
+            nd = _norm_dir(d)
+            all_dirs.add(nd)
+            if nd == ".":
+                return
+            parts = nd.split("/")
+            for i in range(1, len(parts)):
+                all_dirs.add("/".join(parts[:i]))
+
+        for r in reports:
+            d = _norm_dir(r.get("dir_rel_path"))
+            direct_reports[d] = direct_reports.get(d, 0) + 1
+            _add_ancestors(d)
+        for f in files:
+            d = _norm_dir(f.get("dir_rel_path"))
+            direct_files[d] = direct_files.get(d, 0) + 1
+            _add_ancestors(d)
+
+        # Masquer "." s'il ne contient aucun élément direct et qu'il existe des sous-dossiers
+        if "." in all_dirs and direct_reports.get(".", 0) == 0 and direct_files.get(".", 0) == 0 and len(all_dirs) > 1:
+            all_dirs.discard(".")
+
+        folders: List[Dict[str, Any]] = []
+        for d in sorted(all_dirs, key=_folder_sort_key):
+            sub_rep = [r for r in reports if _match_folder(r.get("dir_rel_path"), d, include_subfolders)]
+            sub_files = [f for f in files if _match_folder(f.get("dir_rel_path"), d, include_subfolders)]
+            non_conf = sum(
+                1 for r in sub_rep
+                if r.get("verdict_status") == "NON_CONFORME" or int(r.get("critical_faults_count") or 0) > 0
+            )
+            a_verif = sum(
+                1 for r in sub_rep
+                if r.get("verdict_status") == "A_VERIFIER" or r.get("throttle_detected") or int(r.get("pcie_anomalies_count") or 0) > 0
+            )
+            conforme = sum(1 for r in sub_rep if r.get("verdict_status") == "CONFORME")
+            crit_faults = sum(int(r.get("critical_faults_count") or 0) for r in sub_rep)
+            throttled = sum(1 for r in sub_rep if r.get("throttle_detected"))
+            temps = [
+                float(r.get("gpu_hotspot_max_c") if r.get("gpu_hotspot_max_c") is not None else r.get("gpu_temp_max_c"))
+                for r in sub_rep
+                if r.get("gpu_hotspot_max_c") is not None or r.get("gpu_temp_max_c") is not None
+            ]
+            depth = 0 if (d == "." or "/" not in d) else d.count("/")
+            parent = "" if (d == "." or "/" not in d) else d.rsplit("/", 1)[0]
+            name = "Racine (.)" if d == "." else d.rsplit("/", 1)[-1]
+            folders.append({
+                "path": d,
+                "name": name,
+                "parent": parent,
+                "depth": depth,
+                "direct_report_count": direct_reports.get(d, 0),
+                "direct_file_count": direct_files.get(d, 0),
+                "report_count": len(sub_rep),
+                "file_count": len(sub_files),
+                "non_conforme": non_conf,
+                "a_verifier": a_verif,
+                "conforme": conforme,
+                "critical_faults_count": crit_faults,
+                "throttle_count": throttled,
+                "gpu_temp_max_c": round(max(temps), 1) if temps else None,
+            })
+        return folders
+
+    def get_overview(
+        self,
+        q: str = "",
+        verdict: str = "",
+        anomaly: str = "",
+        folder: str = "",
+        include_subfolders: bool = True,
+    ) -> Dict[str, Any]:
+        """Retourne les KPI, l'arborescence des dossiers, chaque rapport et tous les fichiers filtrés."""
         with self._lock, self._connect() as conn:
             reports = [dict(r) for r in conn.execute("SELECT * FROM reports ORDER BY exported_at DESC, mtime DESC")]
             files = [dict(f) for f in conn.execute("SELECT * FROM files ORDER BY mtime DESC, file_name ASC")]
@@ -725,12 +886,14 @@ class BenchSuiteDB:
         mkey_to_name: Dict[str, str] = {}
         for r in reports:
             rid = int(r["id"])
+            r["dir_rel_path"] = _norm_dir(r.get("dir_rel_path"))
             reports_by_id[rid] = r
             mk = self._machine_key(r)
             r["machine_key"] = mk
             mkey_to_name.setdefault(mk, r.get("system_name") or mk)
 
         for f in files:
+            f["dir_rel_path"] = _norm_dir(f.get("dir_rel_path"))
             rid = f.get("report_id")
             if rid is not None:
                 files_by_rid.setdefault(int(rid), []).append(f)
@@ -745,14 +908,20 @@ class BenchSuiteDB:
         for r in reports:
             r["file_count"] = len(files_by_rid.get(int(r["id"]), []))
 
-        total_reports = len(reports)
-        non_conf = sum(1 for r in reports if r["verdict_status"] == "NON_CONFORME" or r["critical_faults_count"] > 0)
-        to_check = sum(1 for r in reports if r["verdict_status"] == "A_VERIFIER" or r["throttle_detected"] or r["pcie_anomalies_count"] > 0)
-        distinct_machines = len({r["machine_key"] for r in reports})
+        folders = self._build_folders_summary(reports, files, include_subfolders=include_subfolders)
+
+        folder_norm = str(folder or "").replace("\\", "/").strip("/")
+        scoped_reports = [r for r in reports if _match_folder(r.get("dir_rel_path"), folder_norm, include_subfolders)] if folder_norm else reports
+        scoped_files = [f for f in files if _match_folder(f.get("dir_rel_path"), folder_norm, include_subfolders)] if folder_norm else files
+
+        total_reports = len(scoped_reports)
+        non_conf = sum(1 for r in scoped_reports if r["verdict_status"] == "NON_CONFORME" or r["critical_faults_count"] > 0)
+        to_check = sum(1 for r in scoped_reports if r["verdict_status"] == "A_VERIFIER" or r["throttle_detected"] or r["pcie_anomalies_count"] > 0)
+        distinct_machines = len({r["machine_key"] for r in scoped_reports})
 
         ql = q.strip().lower()
         filtered = []
-        for r in reports:
+        for r in scoped_reports:
             if verdict and r["verdict_status"] != verdict:
                 continue
             if anomaly == "throttle" and not r["throttle_detected"]:
@@ -772,6 +941,7 @@ class BenchSuiteDB:
                     str(r.get("cpu_model") or ""),
                     str(r.get("verdict_label") or ""),
                     str(r.get("alerts_summary") or ""),
+                    str(r.get("dir_rel_path") or ""),
                     str(r.get("rel_path") or ""),
                 ]).lower()
                 if ql not in hay:
@@ -830,11 +1000,12 @@ class BenchSuiteDB:
                 m["verdict_status"] = r.get("verdict_status") or m["verdict_status"]
                 m["verdict_label"] = r.get("verdict_label") or m["verdict_label"]
 
-        filtered_files = files
+        filtered_files = scoped_files
         if ql:
             filtered_files = [
-                f for f in files
+                f for f in scoped_files
                 if ql in f["file_name"].lower() or ql in f["rel_path"].lower()
+                or ql in (f.get("dir_rel_path") or "").lower()
                 or ql in f["kind"].lower() or ql in (f.get("report_name") or "").lower()
                 or ql in (f.get("machine_name") or "").lower()
             ]
@@ -845,12 +1016,18 @@ class BenchSuiteDB:
             "schema_version": DB_SCHEMA_VERSION,
             "db_path": str(self.db_path),
             "root_dir": str(self.root_dir),
+            "active_folder": folder_norm,
+            "include_subfolders": bool(include_subfolders),
+            "folders": folders,
             "stats": {
                 "total_reports": total_reports,
+                "global_total_reports": len(reports),
                 "distinct_machines": distinct_machines,
                 "non_conforme": non_conf,
                 "a_verifier": to_check,
-                "total_files": len(files),
+                "total_files": len(scoped_files),
+                "global_total_files": len(files),
+                "total_folders": len(folders),
             },
             "machines": list(machines_map.values()),
             "reports": filtered,
@@ -913,7 +1090,12 @@ class BenchSuiteDB:
         p_json = _safe_resolve(self.root_dir, rep["rel_path"])
         if p_json:
             try:
-                json_data = json.loads(p_json.read_text(encoding="utf-8", errors="replace"))
+                if p_json.suffix.lower() in (".html", ".htm"):
+                    pb = _extract_payload_from_html(p_json.read_bytes())
+                    if pb:
+                        json_data = json.loads(pb.decode("utf-8", errors="replace"))
+                else:
+                    json_data = json.loads(p_json.read_text(encoding="utf-8", errors="replace"))
             except Exception:
                 json_data = None
 
@@ -1030,6 +1212,42 @@ body.light pre.logbox {{ background: #1e1e2e; color: #e2e8f0; }}
 .grid-2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }}
 .chart-box {{ height: 320px; position: relative; }}
 iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }}
+.explorer-layout {{ display: grid; grid-template-columns: 275px minmax(0, 1fr); gap: 14px; align-items: start; }}
+@media (max-width: 980px) {{ .explorer-layout {{ grid-template-columns: 1fr; }} }}
+.folder-sidebar {{
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+  position: sticky; top: 76px; max-height: calc(100vh - 96px); overflow-y: auto;
+}}
+.folder-sidebar h3 {{ margin: 0 0 8px; font-size: 13px; color: var(--accent); display: flex; justify-content: space-between; align-items: center; }}
+.folder-item {{
+  width: 100%; text-align: left; justify-content: space-between; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid transparent; background: transparent; color: var(--text); font-weight: 500;
+  margin-bottom: 3px; font-size: 12px; gap: 6px;
+}}
+.folder-item:hover {{ background: rgba(249, 115, 22, 0.08); border-color: var(--border); }}
+.folder-item.active {{ background: rgba(249, 115, 22, 0.16); border-color: var(--accent); font-weight: 700; }}
+.folder-name {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }}
+.folder-meta {{ display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; font-size: 11px; color: var(--muted); }}
+.folder-pill {{
+  background: var(--card2); border: 1px solid var(--border); border-radius: 6px; padding: 2px 7px;
+  font-size: 11px; color: var(--text); cursor: pointer; display: inline-flex; align-items: center; gap: 4px; font-weight: 600;
+}}
+.folder-pill:hover {{ border-color: var(--accent); color: var(--accent); }}
+.check-inline {{
+  display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px;
+  cursor: pointer; user-select: none; padding: 6px 9px; border: 1px solid var(--border);
+  border-radius: 7px; background: var(--card);
+}}
+.group-row td {{
+  background: var(--card2); font-weight: 700; padding: 9px 10px;
+  border-top: 2px solid var(--border); border-bottom: 1px solid var(--border); cursor: pointer;
+}}
+.group-row:hover td {{ background: rgba(249, 115, 22, 0.10); }}
+.folder-banner {{
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-bottom: 10px; padding: 8px 11px; border-radius: 8px;
+  background: rgba(249, 115, 22, 0.10); border: 1px solid rgba(249, 115, 22, 0.35); font-size: 12px;
+}}
 </style>
 {chart_scripts}
 </head>
@@ -1042,7 +1260,7 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
   <div class="actions">
     <button id="btnRescan" class="btn-accent" onclick="rescanDir()">↻ Réindexer</button>
     <a class="btn" id="btnExportCsv" href="/api/export_fleet_csv">⬇ Export CSV (Excel)</a>
-    <a class="btn" href="/api/export_catalog_html">📄 Catalogue HTML autonome</a>
+    <a class="btn" id="btnExportCatalog" href="/api/export_catalog_html">📄 Catalogue HTML autonome</a>
     <button onclick="toggleTheme()" id="btnTheme">☀ Clair</button>
   </div>
 </header>
@@ -1064,6 +1282,12 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
 
   <div class="toolbar" id="filterBar">
     <input type="text" id="searchBox" placeholder="Rechercher : machine, n° série, modèle, client, dossier, alerte, fichier…" oninput="debouncedLoad()">
+    <select id="folderFilter" onchange="onFolderSelectChange()">
+      <option value="">📁 Tous les dossiers</option>
+    </select>
+    <label class="check-inline" title="Inclure les rapports et fichiers des sous-dossiers">
+      <input type="checkbox" id="subfoldersChk" checked onchange="loadOverview()"> Sous-dossiers
+    </label>
     <select id="verdictFilter" onchange="loadOverview()">
       <option value="">Tous les verdicts</option>
       <option value="NON_CONFORME">NON CONFORME</option>
@@ -1081,74 +1305,94 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
     <select id="sortSelect" onchange="applySortPreset(this.value)">
       <option value="date:desc">Tri : Date (récent d'abord)</option>
       <option value="date:asc">Tri : Date (ancien d'abord)</option>
+      <option value="folder:asc">Tri : Dossier (A → Z)</option>
+      <option value="folder:desc">Tri : Dossier (Z → A)</option>
       <option value="verdict:desc">Tri : Verdict (critique d'abord)</option>
       <option value="heat:desc">Tri : Chauffe &amp; Pannes (max)</option>
       <option value="machine:asc">Tri : Machine (A → Z)</option>
       <option value="serial:asc">Tri : N° Série (A → Z)</option>
       <option value="files:desc">Tri : Nb fichiers (max)</option>
     </select>
+    <label class="check-inline" title="Regrouper visuellement les rapports par dossier">
+      <input type="checkbox" id="groupFolderChk" onchange="renderReports()"> Grouper par dossier
+    </label>
+    <button id="btnClearFolder" class="hidden" onclick="selectFolder('')">✕ Tout afficher</button>
   </div>
 
-  <section id="view-reports" class="card">
-    <p style="margin:0 0 10px;color:var(--muted)"><b>1 ligne = 1 rapport.</b> Clique sur une ligne pour ouvrir son onglet dédié contenant <b>uniquement les fichiers de ce rapport</b>. Clique sur un en-tête de colonne pour trier.</p>
-    <table>
-      <thead>
-        <tr>
-          <th onclick="sortReports('date')">Date <span class="sort-ind" id="s-date">▼</span></th>
-          <th onclick="sortReports('machine')">Machine / Dossier <span class="sort-ind" id="s-machine"></span></th>
-          <th onclick="sortReports('serial')">N° Série / Client <span class="sort-ind" id="s-serial"></span></th>
-          <th onclick="sortReports('verdict')">Verdict <span class="sort-ind" id="s-verdict"></span></th>
-          <th onclick="sortReports('heat')">Chauffe &amp; Erreurs <span class="sort-ind" id="s-heat"></span></th>
-          <th onclick="sortReports('tests')">Tests / Fichiers <span class="sort-ind" id="s-tests"></span></th>
-          <th onclick="sortReports('files')">Ouvrir <span class="sort-ind" id="s-files"></span></th>
-        </tr>
-      </thead>
-      <tbody id="reportsTbody"></tbody>
-    </table>
-  </section>
+  <div class="explorer-layout" id="explorerLayout">
+    <aside class="folder-sidebar" id="folderSidebar">
+      <h3><span>📁 Dossiers</span><span id="foldersTotalBadge" class="pill p-info">0</span></h3>
+      <div id="foldersTree"></div>
+    </aside>
 
-  <section id="view-files" class="card hidden">
-    <div class="toolbar">
-      <select id="reportFilter" onchange="renderFiles()">
-        <option value="">Tous les rapports</option>
-      </select>
-      <select id="kindFilter" onchange="renderFiles()">
-        <option value="">Tous les types</option>
-        <option value="report_json">Rapports JSON</option>
-        <option value="report_html">Rapports HTML</option>
-        <option value="report_pdf">Rapports PDF</option>
-        <option value="report_csv">Tableaux CSV</option>
-        <option value="dmesg">Journaux dmesg</option>
-        <option value="fleet">Synthèses de lot (fleet)</option>
-        <option value="session_state">États / Historique JSON</option>
-      </select>
-      <span id="filesCount" style="color:var(--muted)"></span>
+    <div style="min-width:0">
+      <div id="activeFolderBanner" class="folder-banner hidden"></div>
+
+      <section id="view-reports" class="card">
+        <p style="margin:0 0 10px;color:var(--muted)"><b>1 ligne = 1 rapport.</b> Clique sur une ligne pour ouvrir son onglet dédié contenant <b>uniquement les fichiers de ce rapport</b>, ou clique sur un badge <b>📁 Dossier</b> pour filtrer.</p>
+        <table>
+          <thead>
+            <tr>
+              <th onclick="sortReports('date')">Date <span class="sort-ind" id="s-date">▼</span></th>
+              <th onclick="sortReports('folder')">Dossier <span class="sort-ind" id="s-folder"></span></th>
+              <th onclick="sortReports('machine')">Machine / Modèle <span class="sort-ind" id="s-machine"></span></th>
+              <th onclick="sortReports('serial')">N° Série / Client <span class="sort-ind" id="s-serial"></span></th>
+              <th onclick="sortReports('verdict')">Verdict <span class="sort-ind" id="s-verdict"></span></th>
+              <th onclick="sortReports('heat')">Chauffe &amp; Erreurs <span class="sort-ind" id="s-heat"></span></th>
+              <th onclick="sortReports('tests')">Tests / Fichiers <span class="sort-ind" id="s-tests"></span></th>
+              <th onclick="sortReports('files')">Ouvrir <span class="sort-ind" id="s-files"></span></th>
+            </tr>
+          </thead>
+          <tbody id="reportsTbody"></tbody>
+        </table>
+      </section>
+
+      <section id="view-files" class="card hidden">
+        <div class="toolbar">
+          <select id="reportFilter" onchange="renderFiles()">
+            <option value="">Tous les rapports</option>
+          </select>
+          <select id="kindFilter" onchange="renderFiles()">
+            <option value="">Tous les types</option>
+            <option value="report_json">Rapports JSON</option>
+            <option value="report_html">Rapports HTML</option>
+            <option value="report_pdf">Rapports PDF</option>
+            <option value="report_csv">Tableaux CSV</option>
+            <option value="dmesg">Journaux dmesg</option>
+            <option value="fleet">Synthèses de lot (fleet)</option>
+            <option value="session_state">États / Historique JSON</option>
+          </select>
+          <span id="filesCount" style="color:var(--muted)"></span>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th onclick="sortFiles('report')">Rapport / Machine <span class="sort-ind" id="fs-report"></span></th>
+              <th onclick="sortFiles('name')">Fichier <span class="sort-ind" id="fs-name"></span></th>
+              <th onclick="sortFiles('dir')">Dossier <span class="sort-ind" id="fs-dir"></span></th>
+              <th onclick="sortFiles('kind')">Type <span class="sort-ind" id="fs-kind"></span></th>
+              <th onclick="sortFiles('size')">Taille <span class="sort-ind" id="fs-size"></span></th>
+              <th onclick="sortFiles('mtime')">Modifié <span class="sort-ind" id="fs-mtime">▼</span></th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="filesTbody"></tbody>
+        </table>
+      </section>
     </div>
-    <table>
-      <thead>
-        <tr>
-          <th onclick="sortFiles('report')">Rapport / Machine <span class="sort-ind" id="fs-report"></span></th>
-          <th onclick="sortFiles('name')">Fichier <span class="sort-ind" id="fs-name"></span></th>
-          <th onclick="sortFiles('dir')">Dossier <span class="sort-ind" id="fs-dir"></span></th>
-          <th onclick="sortFiles('kind')">Type <span class="sort-ind" id="fs-kind"></span></th>
-          <th onclick="sortFiles('size')">Taille <span class="sort-ind" id="fs-size"></span></th>
-          <th onclick="sortFiles('mtime')">Modifié <span class="sort-ind" id="fs-mtime">▼</span></th>
-          <th>Actions</th>
-        </tr>
-      </thead>
-      <tbody id="filesTbody"></tbody>
-    </table>
-  </section>
+  </div>
 
   <section id="view-report" class="hidden"></section>
   <section id="view-preview" class="hidden"></section>
 </main>
 
 <script>
-let STATE = {{ machines: [], reports: [], files: [], stats: {{}}, meta: {{}} }};
+let STATE = {{ machines: [], reports: [], files: [], folders: [], stats: {{}}, meta: {{}} }};
 let OPEN_REPORTS = []; // [{{ id, label, title, data, subtab, inlinePreview }}]
 let ACTIVE_TAB = "reports";
 let ACTIVE_REPORT_ID = null;
+let ACTIVE_FOLDER = "";
+let COLLAPSED_GROUPS = new Set();
 let REPORT_SORT = {{ col: "date", dir: "desc" }};
 let FILE_SORT = {{ col: "mtime", dir: "desc" }};
 let CURRENT_CHART = null;
@@ -1211,7 +1455,10 @@ function switchTab(name) {{
   }}
   document.querySelectorAll("#tabBar > .tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   renderReportTabsBar();
-  document.getElementById("filterBar").classList.toggle("hidden", name === "report" || name === "preview");
+  const hideExplorer = (name === "report" || name === "preview");
+  document.getElementById("filterBar").classList.toggle("hidden", hideExplorer);
+  const lay = document.getElementById("explorerLayout");
+  if (lay) lay.classList.toggle("hidden", hideExplorer);
 }}
 
 function debouncedLoad() {{
@@ -1219,12 +1466,98 @@ function debouncedLoad() {{
   SEARCH_TIMER = setTimeout(loadOverview, 180);
 }}
 
+function selectFolder(folderPath) {{
+  ACTIVE_FOLDER = String(folderPath || "");
+  const sel = document.getElementById("folderFilter");
+  if (sel) sel.value = ACTIVE_FOLDER;
+  loadOverview();
+}}
+
+function onFolderSelectChange() {{
+  const sel = document.getElementById("folderFilter");
+  ACTIVE_FOLDER = sel ? String(sel.value || "") : "";
+  loadOverview();
+}}
+
+function toggleFolderGroup(dirKey) {{
+  if (COLLAPSED_GROUPS.has(dirKey)) COLLAPSED_GROUPS.delete(dirKey);
+  else COLLAPSED_GROUPS.add(dirKey);
+  renderReports();
+}}
+
+function folderDisplayLabel(p) {{
+  return (!p || p === ".") ? "Racine (.)" : p;
+}}
+
+function renderFolderSidebar() {{
+  const tree = document.getElementById("foldersTree");
+  const badge = document.getElementById("foldersTotalBadge");
+  const fSel = document.getElementById("folderFilter");
+  const banner = document.getElementById("activeFolderBanner");
+  const clearBtn = document.getElementById("btnClearFolder");
+  const folders = STATE.folders || [];
+  if (badge) badge.textContent = String(folders.length);
+
+  if (fSel) {{
+    fSel.innerHTML = '<option value="">📁 Tous les dossiers</option>'
+      + folders.map(f => {{
+          const indent = "\\u00A0\\u00A0".repeat(Number(f.depth || 0));
+          const lbl = `${{indent}}${{f.path === "." ? "Racine (.)" : f.name}} (${{f.report_count}} rap. · ${{f.file_count}} fich.)`;
+          return `<option value="${{esc(f.path)}}">${{esc(lbl)}}</option>`;
+        }}).join("");
+    fSel.value = ACTIVE_FOLDER;
+  }}
+
+  if (clearBtn) clearBtn.classList.toggle("hidden", !ACTIVE_FOLDER);
+  if (banner) {{
+    if (ACTIVE_FOLDER) {{
+      const cur = folders.find(f => f.path === ACTIVE_FOLDER);
+      const subTxt = document.getElementById("subfoldersChk")?.checked ? " (avec sous-dossiers)" : " (dossier seul)";
+      const extra = cur
+        ? ` — <b>${{cur.report_count}}</b> rapport(s), <b>${{cur.file_count}}</b> fichier(s)`
+          + (cur.non_conforme ? ` · <span class="p-err">${{cur.non_conforme}} non conforme(s)</span>` : "")
+          + (cur.a_verifier ? ` · <span class="p-warn">${{cur.a_verifier}} à vérifier</span>` : "")
+          + (cur.gpu_temp_max_c != null ? ` · T° max GPU ${{cur.gpu_temp_max_c}} °C` : "")
+        : "";
+      banner.innerHTML = `<span>📁 Dossier actif : <b>${{esc(folderDisplayLabel(ACTIVE_FOLDER))}}</b>${{esc(subTxt)}}${{extra}}</span>
+        <button onclick="selectFolder('')">✕ Tous les dossiers</button>`;
+      banner.classList.remove("hidden");
+    }} else {{
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+    }}
+  }}
+
+  if (!tree) return;
+  const gRep = (STATE.stats && STATE.stats.global_total_reports != null) ? STATE.stats.global_total_reports : (STATE.stats.total_reports || 0);
+  const gFiles = (STATE.stats && STATE.stats.global_total_files != null) ? STATE.stats.global_total_files : (STATE.stats.total_files || 0);
+  const allBtn = `<button class="folder-item ${{ACTIVE_FOLDER === "" ? "active" : ""}}" onclick="selectFolder('')">
+    <span class="folder-name">📂 Tous les dossiers</span>
+    <span class="folder-meta"><span>${{gRep}}</span><span style="opacity:.7">(${{gFiles}}f)</span></span>
+  </button>`;
+
+  const itemsHtml = folders.map(f => {{
+    const pad = 8 + Math.min(Number(f.depth || 0), 5) * 14;
+    const isAct = ACTIVE_FOLDER === f.path;
+    const icon = f.path === "." ? "🏠" : "📁";
+    const statusPills = [];
+    if (f.non_conforme > 0) statusPills.push(`<span class="p-err" title="Non conformes">●${{f.non_conforme}}</span>`);
+    if (f.a_verifier > 0) statusPills.push(`<span class="p-warn" title="À vérifier">●${{f.a_verifier}}</span>`);
+    return `<button class="folder-item ${{isAct ? "active" : ""}}" style="padding-left:${{pad}}px" title="${{esc(f.path)}} — ${{f.report_count}} rapport(s), ${{f.file_count}} fichier(s)" onclick="selectFolder(${{escJs(f.path)}})">
+      <span class="folder-name">${{icon}} ${{esc(f.name)}}</span>
+      <span class="folder-meta">${{statusPills.join("")}}<span>${{f.report_count}}</span><span style="opacity:.65">(${{f.file_count}}f)</span></span>
+    </button>`;
+  }}).join("");
+
+  tree.innerHTML = allBtn + (itemsHtml || '<p style="color:var(--muted);font-size:12px;margin:6px 0 0">Aucun sous-dossier.</p>');
+}}
+
 function sortReports(col) {{
   if (REPORT_SORT.col === col) {{
     REPORT_SORT.dir = (REPORT_SORT.dir === "asc") ? "desc" : "asc";
   }} else {{
     REPORT_SORT.col = col;
-    REPORT_SORT.dir = (col === "machine" || col === "serial") ? "asc" : "desc";
+    REPORT_SORT.dir = (col === "machine" || col === "serial" || col === "folder") ? "asc" : "desc";
   }}
   const preset = `${{REPORT_SORT.col}}:${{REPORT_SORT.dir}}`;
   const sel = document.getElementById("sortSelect");
@@ -1252,8 +1585,13 @@ async function loadOverview() {{
   const q = encodeURIComponent(document.getElementById("searchBox").value || "");
   const v = encodeURIComponent(document.getElementById("verdictFilter").value || "");
   const a = encodeURIComponent(document.getElementById("anomalyFilter").value || "");
-  document.getElementById("btnExportCsv").href = `/api/export_fleet_csv?q=${{q}}&verdict=${{v}}&anomaly=${{a}}`;
-  const resp = await fetch(`/api/overview?q=${{q}}&verdict=${{v}}&anomaly=${{a}}`);
+  const sub = document.getElementById("subfoldersChk")?.checked ? "1" : "0";
+  const flt = encodeURIComponent(ACTIVE_FOLDER || "");
+  const qs = `q=${{q}}&verdict=${{v}}&anomaly=${{a}}&folder=${{flt}}&subfolders=${{sub}}`;
+  document.getElementById("btnExportCsv").href = `/api/export_fleet_csv?${{qs}}`;
+  const catBtn = document.getElementById("btnExportCatalog");
+  if (catBtn) catBtn.href = `/api/export_catalog_html?${{qs}}`;
+  const resp = await fetch(`/api/overview?${{qs}}`);
   STATE = await resp.json();
 
   const vViewer = STATE.viewer_version || (STATE.meta && STATE.meta.viewer_version) || "—";
@@ -1274,8 +1612,9 @@ async function loadOverview() {{
         const dt = reportDisplayDate(r);
         return `<option value="${{r.id}}">${{esc(r.system_name || r.file_name)}} — ${{esc(dt)}} (${{r.file_count || 0}} fich.)</option>`;
       }}).join("");
-  rSel.value = prevVal;
+  if ([...rSel.options].some(o => o.value === prevVal)) rSel.value = prevVal;
 
+  renderFolderSidebar();
   renderReports();
   renderFiles();
 }}
@@ -1290,6 +1629,8 @@ function getSortedReports() {{
     let d = 0;
     if (col === "date") {{
       d = reportDateTs(a) - reportDateTs(b);
+    }} else if (col === "folder") {{
+      d = cmpStr(a.dir_rel_path, b.dir_rel_path) || cmpStr(a.system_name, b.system_name);
     }} else if (col === "machine") {{
       d = cmpStr(a.system_name, b.system_name) || cmpStr(a.dir_rel_path, b.dir_rel_path);
     }} else if (col === "serial") {{
@@ -1313,48 +1654,90 @@ function getSortedReports() {{
     return d * mul;
   }});
 
-  for (const k of ["date", "machine", "serial", "verdict", "heat", "tests", "files"]) {{
+  for (const k of ["date", "folder", "machine", "serial", "verdict", "heat", "tests", "files"]) {{
     const el = document.getElementById("s-" + k);
     if (el) el.textContent = (k === col) ? (REPORT_SORT.dir === "asc" ? "▲" : "▼") : "";
   }}
   return rows;
 }}
 
+function _renderReportRow(r) {{
+  const dt = reportDisplayDate(r);
+  const hwTags = [];
+  if (r.gpu_hotspot_max_c != null) hwTags.push(`Hotspot ${{r.gpu_hotspot_max_c}} °C`);
+  else if (r.gpu_temp_max_c != null) hwTags.push(`GPU ${{r.gpu_temp_max_c}} °C`);
+  if (r.throttle_detected) hwTags.push('<span class="p-warn">⚠ Throttling</span>');
+  if (r.critical_faults_count) hwTags.push(`<span class="p-err">✘ ${{r.critical_faults_count}} panne(s)</span>`);
+  if (r.pcie_anomalies_count) hwTags.push(`<span class="p-warn">PCIe (${{r.pcie_anomalies_count}})</span>`);
+  if (r.inventory_diffs_count) hwTags.push(`<span class="p-warn">Inventaire (${{r.inventory_diffs_count}})</span>`);
+  if (r.incomplete_sections_count) hwTags.push(`<span class="p-warn">Incomplet (${{r.incomplete_sections_count}})</span>`);
+
+  const dirTxt = r.dir_rel_path || ".";
+  const subModel = r.model || r.cpu_model || "";
+  const fc = Number(r.file_count || 0);
+  const countsTxt = `${{r.ok_count}}/${{r.bench_count}} tests OK`
+    + (r.failed_count ? ` · <span class="p-err">${{r.failed_count}} échec</span>` : "")
+    + `<br><small style="color:var(--muted)"><b>${{fc}} fichier(s)</b></small>`;
+
+  return `<tr class="row-click" onclick="openReportTab(${{r.id}})">
+    <td style="white-space:nowrap">${{esc(dt)}}</td>
+    <td><button class="folder-pill" title="Filtrer sur ce dossier : ${{esc(dirTxt)}}" onclick="event.stopPropagation(); selectFolder(${{escJs(dirTxt)}})">📁 ${{esc(folderDisplayLabel(dirTxt))}}</button></td>
+    <td><button class="mach-link" onclick="event.stopPropagation(); openReportTab(${{r.id}})">${{esc(r.system_name || r.file_name || "—")}}</button><br>
+        <small style="color:var(--muted)">${{esc(subModel)}}</small></td>
+    <td>${{esc(r.serial || "—")}}<br><small style="color:var(--muted)">${{esc(r.client || "")}} ${{r.order_no ? "· " + esc(r.order_no) : ""}}</small></td>
+    <td>${{verdictBadge(r.verdict_status, r.verdict_label)}}</td>
+    <td>${{hwTags.join(" · ") || '<span style="color:var(--muted)">RAS</span>'}}</td>
+    <td>${{countsTxt}}</td>
+    <td><button class="btn-accent" onclick="event.stopPropagation(); openReportTab(${{r.id}})">Ouvrir (${{fc}})</button></td>
+  </tr>`;
+}}
+
 function renderReports() {{
   const tb = document.getElementById("reportsTbody");
   const rows = getSortedReports();
   if (!rows.length) {{
-    tb.innerHTML = '<tr><td colspan="7" style="color:var(--muted);padding:18px">Aucun rapport correspondant dans le dossier.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:18px">Aucun rapport correspondant dans ce dossier.</td></tr>';
     return;
   }}
-  tb.innerHTML = rows.map(r => {{
-    const dt = reportDisplayDate(r);
-    const hwTags = [];
-    if (r.gpu_hotspot_max_c != null) hwTags.push(`Hotspot ${{r.gpu_hotspot_max_c}} °C`);
-    else if (r.gpu_temp_max_c != null) hwTags.push(`GPU ${{r.gpu_temp_max_c}} °C`);
-    if (r.throttle_detected) hwTags.push('<span class="p-warn">⚠ Throttling</span>');
-    if (r.critical_faults_count) hwTags.push(`<span class="p-err">✘ ${{r.critical_faults_count}} panne(s)</span>`);
-    if (r.pcie_anomalies_count) hwTags.push(`<span class="p-warn">PCIe (${{r.pcie_anomalies_count}})</span>`);
-    if (r.inventory_diffs_count) hwTags.push(`<span class="p-warn">Inventaire (${{r.inventory_diffs_count}})</span>`);
-    if (r.incomplete_sections_count) hwTags.push(`<span class="p-warn">Incomplet (${{r.incomplete_sections_count}})</span>`);
-
-    const subModel = [r.model || r.cpu_model || "", (r.dir_rel_path && r.dir_rel_path !== ".") ? r.dir_rel_path : ""].filter(Boolean).join(" · ");
-    const fc = Number(r.file_count || 0);
-    const countsTxt = `${{r.ok_count}}/${{r.bench_count}} tests OK`
-      + (r.failed_count ? ` · <span class="p-err">${{r.failed_count}} échec</span>` : "")
-      + `<br><small style="color:var(--muted)"><b>${{fc}} fichier(s)</b></small>`;
-
-    return `<tr class="row-click" onclick="openReportTab(${{r.id}})">
-      <td style="white-space:nowrap">${{esc(dt)}}</td>
-      <td><button class="mach-link" onclick="event.stopPropagation(); openReportTab(${{r.id}})">${{esc(r.system_name || r.file_name || "—")}}</button><br>
-          <small style="color:var(--muted)">${{esc(subModel)}}</small></td>
-      <td>${{esc(r.serial || "—")}}<br><small style="color:var(--muted)">${{esc(r.client || "")}} ${{r.order_no ? "· " + esc(r.order_no) : ""}}</small></td>
-      <td>${{verdictBadge(r.verdict_status, r.verdict_label)}}</td>
-      <td>${{hwTags.join(" · ") || '<span style="color:var(--muted)">RAS</span>'}}</td>
-      <td>${{countsTxt}}</td>
-      <td><button class="btn-accent" onclick="event.stopPropagation(); openReportTab(${{r.id}})">Ouvrir (${{fc}})</button></td>
+  const grouped = !!document.getElementById("groupFolderChk")?.checked;
+  if (!grouped) {{
+    tb.innerHTML = rows.map(_renderReportRow).join("");
+    return;
+  }}
+  const groups = new Map();
+  for (const r of rows) {{
+    const d = r.dir_rel_path || ".";
+    if (!groups.has(d)) groups.set(d, []);
+    groups.get(d).push(r);
+  }}
+  const cmpDir = (a, b) => String(a || "").localeCompare(String(b || ""), "fr", {{ numeric: true, sensitivity: "base" }});
+  const dirKeys = Array.from(groups.keys()).sort((a, b) => (a === "." ? -1 : b === "." ? 1 : cmpDir(a, b)));
+  let html = "";
+  for (const d of dirKeys) {{
+    const items = groups.get(d);
+    const collapsed = COLLAPSED_GROUPS.has(d);
+    const nFail = items.filter(x => x.verdict_status === "NON_CONFORME" || x.critical_faults_count > 0).length;
+    const nWarn = items.filter(x => x.verdict_status === "A_VERIFIER" || x.throttle_detected || x.pcie_anomalies_count > 0).length;
+    const nOk = items.filter(x => x.verdict_status === "CONFORME").length;
+    const temps = items.map(x => x.gpu_hotspot_max_c ?? x.gpu_temp_max_c).filter(x => x != null);
+    const maxT = temps.length ? ` · T° max GPU ${{Math.max(...temps)}} °C` : "";
+    const pills = [
+      `${{items.length}} rapport(s)`,
+      nOk ? `<span class="p-ok">${{nOk}} conforme(s)</span>` : "",
+      nWarn ? `<span class="p-warn">${{nWarn}} à vérifier</span>` : "",
+      nFail ? `<span class="p-err">${{nFail}} non conforme(s)</span>` : "",
+    ].filter(Boolean).join(" · ");
+    html += `<tr class="group-row" onclick="toggleFolderGroup(${{escJs(d)}})">
+      <td colspan="8">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <span>${{collapsed ? "▶" : "▼"}} 📁 ${{esc(folderDisplayLabel(d))}} — <span style="font-weight:500">${{pills}}${{esc(maxT)}}</span></span>
+          <button class="folder-pill" onclick="event.stopPropagation(); selectFolder(${{escJs(d)}})">Filtrer ce dossier</button>
+        </div>
+      </td>
     </tr>`;
-  }}).join("");
+    if (!collapsed) html += items.map(_renderReportRow).join("");
+  }}
+  tb.innerHTML = html;
 }}
 
 function makeTabLabel(r) {{
@@ -1670,7 +2053,7 @@ function renderFiles() {{
     return `<tr>
       <td>${{repBtn}}</td>
       <td><b>${{esc(f.file_name)}}</b>${{errNote}}</td>
-      <td style="color:var(--muted)">${{esc(f.dir_rel_path)}}</td>
+      <td><button class="folder-pill" onclick="selectFolder(${{escJs(f.dir_rel_path || '.')}})">📁 ${{esc(folderDisplayLabel(f.dir_rel_path))}}</button></td>
       <td><span class="pill p-info">${{esc(f.kind)}}</span></td>
       <td>${{fmtSize(f.size)}}</td>
       <td>${{fmtDate(f.mtime)}}</td>
@@ -1784,15 +2167,23 @@ loadOverview();
 </html>"""
 
 
-def export_static_catalog_html(db: BenchSuiteDB, q: str = "", verdict: str = "", anomaly: str = "") -> str:
+def export_static_catalog_html(
+    db: BenchSuiteDB,
+    q: str = "",
+    verdict: str = "",
+    anomaly: str = "",
+    folder: str = "",
+    include_subfolders: bool = True,
+) -> str:
     """Génère un catalogue HTML autonome exportable (ouvrable sans serveur ni Python)."""
-    ov = db.get_overview(q=q, verdict=verdict, anomaly=anomaly)
+    ov = db.get_overview(q=q, verdict=verdict, anomaly=anomaly, folder=folder, include_subfolders=include_subfolders)
     rows_html = []
     for r in ov["reports"]:
         st = r["verdict_status"]
         col = "#a6e3a1" if st == "CONFORME" else "#f9e2af" if st == "A_VERIFIER" else "#f38ba8" if st == "NON_CONFORME" else "#9ca3af"
         rows_html.append(
             f"<tr><td>{_html.escape((r.get('exported_at') or '')[:16].replace('T', ' '))}</td>"
+            f"<td><code>{_html.escape(r.get('dir_rel_path') or '.')}</code></td>"
             f"<td><b>{_html.escape(r.get('system_name') or '')}</b><br><small>{_html.escape(r.get('model') or '')}</small></td>"
             f"<td>{_html.escape(r.get('serial') or '—')}</td>"
             f"<td>{_html.escape(r.get('client') or '—')}</td>"
@@ -1805,6 +2196,7 @@ def export_static_catalog_html(db: BenchSuiteDB, q: str = "", verdict: str = "",
     meta = ov.get("meta") or {}
     db_schema = _html.escape(str(meta.get("schema_version") or DB_SCHEMA_VERSION))
     db_viewer = _html.escape(str(meta.get("viewer_version") or VIEWER_VERSION))
+    folder_note = f" · Dossier filtré : {_html.escape(folder)}" if folder else ""
     return (
         "<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Catalogue BenchSuite</title>"
         "<style>body{background:#0d0d0d;color:#ececec;font:13px 'Segoe UI',sans-serif;padding:24px}"
@@ -1812,9 +2204,9 @@ def export_static_catalog_html(db: BenchSuiteDB, q: str = "", verdict: str = "",
         "th{color:#f97316;background:#141414}</style></head><body>"
         f"<h1>Catalogue BenchSuite ({len(ov['reports'])} rapports)</h1>"
         f"<p>Viewer v{_html.escape(VIEWER_VERSION)} · BDD schéma v{db_schema} (indexée par v{db_viewer}) · "
-        f"Source : {_html.escape(str(db.root_dir))} · Généré le {_dt.datetime.now():%Y-%m-%d %H:%M}</p>"
-        "<table><thead><tr><th>Date</th><th>Machine</th><th>N° Série</th><th>Client</th><th>Verdict</th>"
-        "<th>T° max GPU</th><th>Pannes</th><th>Tests OK</th><th>Fichier JSON</th></tr></thead>"
+        f"Source : {_html.escape(str(db.root_dir))}{folder_note} · Généré le {_dt.datetime.now():%Y-%m-%d %H:%M}</p>"
+        "<table><thead><tr><th>Date</th><th>Dossier</th><th>Machine</th><th>N° Série</th><th>Client</th><th>Verdict</th>"
+        "<th>T° max GPU</th><th>Pannes</th><th>Tests OK</th><th>Fichier source</th></tr></thead>"
         f"<tbody>{''.join(rows_html)}</tbody></table></body></html>"
     )
 
@@ -1851,7 +2243,10 @@ def make_handler(db: BenchSuiteDB):
                 return
 
             if parsed.path == "/api/overview":
-                self._send_json(db.get_overview(q=q1("q"), verdict=q1("verdict"), anomaly=q1("anomaly")))
+                self._send_json(db.get_overview(
+                    q=q1("q"), verdict=q1("verdict"), anomaly=q1("anomaly"),
+                    folder=q1("folder"), include_subfolders=(q1("subfolders") != "0"),
+                ))
                 return
 
             if parsed.path == "/api/machine":
@@ -1919,9 +2314,12 @@ def make_handler(db: BenchSuiteDB):
                 return
 
             if parsed.path == "/api/export_fleet_csv":
-                ov = db.get_overview(q=q1("q"), verdict=q1("verdict"), anomaly=q1("anomaly"))
+                ov = db.get_overview(
+                    q=q1("q"), verdict=q1("verdict"), anomaly=q1("anomaly"),
+                    folder=q1("folder"), include_subfolders=(q1("subfolders") != "0"),
+                )
                 buf = io.StringIO()
-                cols = ["exported_at", "system_name", "model", "serial", "client", "order_no", "operator",
+                cols = ["exported_at", "dir_rel_path", "system_name", "model", "serial", "client", "order_no", "operator",
                         "verdict_label", "bench_count", "ok_count", "failed_count", "critical_faults_count",
                         "gpu_temp_max_c", "gpu_hotspot_max_c", "throttle_detected", "pcie_anomalies_count",
                         "inventory_diffs_count", "rel_path"]
@@ -1937,7 +2335,10 @@ def make_handler(db: BenchSuiteDB):
                 return
 
             if parsed.path == "/api/export_catalog_html":
-                doc = export_static_catalog_html(db, q=q1("q"), verdict=q1("verdict"), anomaly=q1("anomaly"))
+                doc = export_static_catalog_html(
+                    db, q=q1("q"), verdict=q1("verdict"), anomaly=q1("anomaly"),
+                    folder=q1("folder"), include_subfolders=(q1("subfolders") != "0"),
+                )
                 self._send_bytes(
                     doc.encode("utf-8"), "text/html; charset=utf-8",
                     extra_headers={"Content-Disposition": 'attachment; filename="benchsuite_catalogue.html"'},

@@ -2,6 +2,13 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.35 — viewer Windows : prise en compte de l’arborescence des dossiers &amp; rapports HTML seuls :</b> "
+    "mise à jour de <tt>windows_viewer/benchsuite_viewer.py</tt> pour exploiter les dossiers dans lesquels les tests sont classés. "
+    "(1) <b>Arborescence &amp; filtrage par dossier :</b> nouveau panneau latéral cliquable <b>📁 Dossiers</b>, menu déroulant et case <i>Sous-dossiers</i> "
+    "(inclus par défaut, ou dossier exact uniquement), partagés entre l’onglet <i>Rapports</i> et l’onglet <i>Tous les fichiers</i>, avec KPI adaptés au dossier actif. "
+    "(2) <b>Colonne, tri et groupement :</b> colonne <b>Dossier</b> cliquable, tri <i>Dossier (A → Z / Z → A)</i> et option <b>Grouper par dossier</b> avec groupes repliables et synthèse thermique/alertes. "
+    "(3) <b>Repli HTML seul &amp; cohérence des exports :</b> si un dossier ne contient qu’un rapport <tt>.html</tt> sans son <tt>.json</tt> à côté, son payload embarqué est indexé automatiquement "
+    "(tout en conservant la priorité au <tt>.json</tt> s’il est présent), et les exports CSV parc / Catalogue HTML autonome incluent la colonne <b>Dossier</b> et respectent le dossier filtré.",
     "<b>Version 1.0.34 — conservation universelle des données &amp; courbes sur erreur pour tous les benchmarks :</b> "
     "(1) <b>Filet de sécurité du moteur de séquences (<tt>core/runner.py</tt>) :</b> "
     "les points de télémétrie émis via <tt>series_cb</tt> sont désormais capturés au vol pour chaque étape ; si un test lève une exception imprévue, "

@@ -296,6 +296,123 @@ class TestWindowsViewerDBAndServer(unittest.TestCase):
                     self.assertTrue(rels.isdisjoint(prev_rels))
                 seen_file_sets.append(rels)
 
+    def test_folder_hierarchy_filtering_exports_and_html_fallback(self):
+        """Vérifie le classement par dossiers (arborescence, sous-dossiers, KPI, exports CSV/HTML)
+        ainsi que l'indexation d'un rapport HTML seul sans fichier JSON."""
+        import shutil
+        import subprocess
+        from windows_viewer.benchsuite_viewer import build_viewer_html
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Racine : un fichier fleet global
+            (root / "fleet_summary.csv").write_text("machine;verdict\nN1;CONFORME\n", encoding="utf-8")
+
+            # ClientA/Lot1/Node1 : rapport JSON complet (NON_CONFORME)
+            d_n1 = root / "ClientA" / "Lot1" / "Node1"
+            d_n1.mkdir(parents=True)
+            rep_n1 = _sample_report("Node1", "SN-A1", "NON_CONFORME")
+            (d_n1 / "benchsuite_report_20261201_100000.json").write_text(json.dumps(rep_n1), encoding="utf-8")
+            (d_n1 / "dmesg_20261201_100000.txt").write_text("RAS", encoding="utf-8")
+
+            # ClientA/Lot2 : rapport HTML seul (sans .json à côté) avec <script id="payload">
+            d_l2 = root / "ClientA" / "Lot2"
+            d_l2.mkdir(parents=True)
+            rep_l2 = _sample_report("Node-HTML-Only", "SN-A2", "A_VERIFIER")
+            payload_js = json.dumps(rep_l2).replace("</", "<\\/")
+            html_only = (
+                '<!DOCTYPE html><html><body>'
+                f'<script type="application/json" id="payload">{payload_js}</script>'
+                '</body></html>'
+            )
+            (d_l2 / "benchsuite_report_20261202_110000.html").write_text(html_only, encoding="utf-8")
+
+            # ClientB : rapport JSON (CONFORME)
+            d_b = root / "ClientB"
+            d_b.mkdir()
+            rep_b = _sample_report("Node-B", "SN-B1", "CONFORME")
+            rep_b["verdict"]["label"] = "Conforme"
+            rep_b["summary"] = {"bench_count": 1, "ok": 1, "failed": 0, "stopped": 0, "skipped": 0}
+            rep_b["results"][0]["status"] = "ok"
+            rep_b["results"][0]["metrics"]["hardware_events"] = []
+            (d_b / "benchsuite_report_20261203_090000.json").write_text(json.dumps(rep_b), encoding="utf-8")
+
+            db = BenchSuiteDB(root)
+            s1 = db.scan()
+            self.assertEqual(s1["updated_reports"], 3)
+
+            # Vérifier la liste hiérarchique des dossiers
+            ov_all = db.get_overview()
+            fpaths = [f["path"] for f in ov_all["folders"]]
+            self.assertEqual(fpaths, [".", "ClientA", "ClientA/Lot1", "ClientA/Lot1/Node1", "ClientA/Lot2", "ClientB"])
+            by_path = {f["path"]: f for f in ov_all["folders"]}
+            self.assertEqual(by_path["ClientA"]["report_count"], 2)
+            self.assertEqual(by_path["ClientA"]["direct_report_count"], 0)
+            self.assertEqual(by_path["ClientA"]["non_conforme"], 1)
+            self.assertEqual(by_path["ClientA"]["a_verifier"], 1)
+            self.assertEqual(by_path["."]["file_count"], 1)
+
+            # Filtrage sur ClientA avec vs sans sous-dossiers
+            ov_ca_sub = db.get_overview(folder="ClientA", include_subfolders=True)
+            self.assertEqual(ov_ca_sub["stats"]["total_reports"], 2)
+            self.assertEqual(ov_ca_sub["stats"]["global_total_reports"], 3)
+            self.assertEqual({r["system_name"] for r in ov_ca_sub["reports"]}, {"Node1", "Node-HTML-Only"})
+
+            ov_ca_exact = db.get_overview(folder="ClientA", include_subfolders=False)
+            self.assertEqual(ov_ca_exact["stats"]["total_reports"], 0)
+
+            ov_root = db.get_overview(folder=".", include_subfolders=True)
+            self.assertEqual(ov_root["stats"]["total_reports"], 0)
+            self.assertEqual(len(ov_root["files"]), 1)
+            self.assertEqual(ov_root["files"][0]["file_name"], "fleet_summary.csv")
+
+            # Le rapport HTML seul expose bien son payload dans get_report_detail
+            html_rep = [r for r in ov_all["reports"] if r["system_name"] == "Node-HTML-Only"][0]
+            det_html = db.get_report_detail(html_rep["id"])
+            self.assertIsNotNone(det_html)
+            self.assertIsNotNone(det_html["payload"])
+            self.assertEqual(det_html["payload"]["metadata"]["serial"], "SN-A2")
+
+            # Si on ajoute ensuite le .json correspondant à côté du .html, le .json prend la priorité
+            (d_l2 / "benchsuite_report_20261202_110000.json").write_text(json.dumps(rep_l2), encoding="utf-8")
+            db.scan()
+            ov_l2 = db.get_overview(folder="ClientA/Lot2")
+            self.assertEqual(len(ov_l2["reports"]), 1)
+            self.assertEqual(ov_l2["reports"][0]["rel_path"], "ClientA/Lot2/benchsuite_report_20261202_110000.json")
+
+            # Endpoints HTTP + exports CSV / Catalogue HTML filtrés par dossier
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/overview?folder=ClientA&subfolders=1") as r:
+                    api_ca = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(len(api_ca["reports"]), 2)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export_fleet_csv?folder=ClientB") as r:
+                    csv_txt = r.read().decode("utf-8-sig")
+                    self.assertIn("dir_rel_path", csv_txt.splitlines()[0])
+                    self.assertIn("Node-B", csv_txt)
+                    self.assertNotIn("Node1", csv_txt)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export_catalog_html?folder=ClientB") as r:
+                    cat_txt = r.read().decode("utf-8")
+                    self.assertIn("Dossier filtré : ClientB", cat_txt)
+                    self.assertIn("Node-B", cat_txt)
+                    self.assertNotIn("Node1", cat_txt)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # Validité syntaxique du JS embarqué dans la page du viewer (si node est disponible)
+            node = shutil.which("node")
+            if node:
+                page = build_viewer_html()
+                js_block = page.split("<script>\nlet STATE =", 1)[1].rsplit("</script>", 1)[0]
+                js_path = root / "viewer_check.js"
+                js_path.write_text("let STATE =" + js_block, encoding="utf-8")
+                chk = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
