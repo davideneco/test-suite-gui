@@ -60,6 +60,7 @@ _ALLOWED_BINARIES = frozenset({
     "ethtool",
     "ip",
     "iperf3",
+    "nmcli",
     "modprobe",
     "systemctl",
     "turbostat",

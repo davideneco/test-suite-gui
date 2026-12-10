@@ -437,12 +437,25 @@ def _read_iface_counters(iface: str, netns: str = "", run_priv_fn=None) -> dict:
     return stats
 
 
-def _read_nic_temps(ifaces: list) -> dict:
+def _resolve_nic_hwmon_dirs(ifaces: list) -> dict:
+    """Résout les répertoires `/sys/bus/pci/.../hwmon` avant déplacement en netns (restent lisibles dans init_net)."""
+    out = {}
+    for iface in ifaces:
+        hw_root = f"/sys/class/net/{iface}/device/hwmon"
+        if os.path.isdir(hw_root):
+            try:
+                out[iface] = os.path.realpath(hw_root)
+            except Exception:
+                out[iface] = hw_root
+    return out
+
+
+def _read_nic_temps(ifaces: list, hwmon_dirs: "dict | None" = None) -> dict:
     """Relève les températures hwmon exposées directement par les cartes réseau cibles (jamais le CPU)."""
     temps = {}
     for iface in ifaces:
-        hw_root = f"/sys/class/net/{iface}/device/hwmon"
-        if not os.path.isdir(hw_root):
+        hw_root = (hwmon_dirs or {}).get(iface) or f"/sys/class/net/{iface}/device/hwmon"
+        if not hw_root or not os.path.isdir(hw_root):
             continue
         vals = []
         try:
@@ -476,14 +489,43 @@ def _read_iface_speed_mbps(iface: str) -> int:
         return 0
 
 
-def _read_iface_carrier(iface: str) -> "bool | None":
-    """Indique si le câble physique est détecté (`carrier == 1`) sur une interface du namespace racine."""
+def _read_iface_carrier(iface: str, netns: str = "", run_priv_fn=None) -> "bool | None":
+    """Indique si le câble physique est détecté (`carrier == 1` / `LOWER_UP`) sur une interface (init_net ou netns)."""
+    if not netns:
+        try:
+            with open(f"/sys/class/net/{iface}/carrier", encoding="utf-8") as f:
+                v = f.read().strip()
+            return (v == "1") if v in ("0", "1") else None
+        except Exception:
+            return None
     try:
-        with open(f"/sys/class/net/{iface}/carrier", encoding="utf-8") as f:
-            v = f.read().strip()
-        return (v == "1") if v in ("0", "1") else None
+        runner = run_priv_fn or _run_net_priv
+        r = runner(["ip", "-n", netns, "-j", "link", "show", "dev", iface], timeout=5)
+        if r and getattr(r, "returncode", 1) == 0 and getattr(r, "stdout", ""):
+            arr = json.loads(r.stdout)
+            if isinstance(arr, list) and arr:
+                flags = arr[0].get("flags") or []
+                oper = str(arr[0].get("operstate") or "").upper()
+                if "LOWER_UP" in flags or oper == "UP":
+                    return True
+                return False
     except Exception:
-        return None
+        pass
+    return None
+
+
+def _is_nm_managed(iface: str) -> bool:
+    """Indique si NetworkManager gère actuellement `iface` (best-effort, False si nmcli absent)."""
+    if not tool_exists("nmcli"):
+        return False
+    try:
+        r = subprocess.run(
+            ["nmcli", "-g", "GENERAL.NM-MANAGED", "dev", "show", iface],
+            capture_output=True, text=True, timeout=4,
+        )
+        return r.returncode == 0 and (r.stdout or "").strip().lower() == "yes"
+    except Exception:
+        return False
 
 
 def _run_net_priv(cmd: list, timeout: int = 15):
@@ -495,7 +537,7 @@ def _run_net_priv(cmd: list, timeout: int = 15):
 
 
 def _start_net_priv_server(cmd: list):
-    """Démarre `iperf3 -s` dans le network namespace (direct si root, sinon via `start_elevated_job`)."""
+    """Démarre un processus privilégié (iperf3 -s ou iperf3 -c dans un netns) via Popen si root ou start_elevated_job."""
     from core.privileged import is_root, start_elevated_job
     if is_root():
         return subprocess.Popen(
@@ -506,7 +548,7 @@ def _start_net_priv_server(cmd: list):
 
 
 def _stop_net_priv_server(proc) -> None:
-    """Arrête proprement un serveur iperf3 lancé dans un netns (Popen ou ElevatedProcess)."""
+    """Arrête proprement un processus lancé dans un netns (Popen ou ElevatedProcess)."""
     if proc is None:
         return
     try:
@@ -534,6 +576,76 @@ def _stop_net_priv_server(proc) -> None:
         pass
 
 
+def _iperf3_run_netns(cmd: list, time_s: int, kill_event=None) -> tuple:
+    """Exécute `ip netns exec <ns> iperf3 ...` avec privilèges, arrêt propre via `kill_event` et timeout explicite."""
+    try:
+        proc = _start_net_priv_server(cmd)
+    except Exception as e:
+        return -1, "", str(e), False
+    deadline = time.time() + max(int(time_s) + 40, 60)
+    killed = False
+    timed_out = False
+    while proc.poll() is None:
+        if kill_event and kill_event.is_set():
+            killed = True
+            _stop_net_priv_server(proc)
+            break
+        if time.time() > deadline:
+            timed_out = True
+            _stop_net_priv_server(proc)
+            break
+        time.sleep(0.25)
+    out, err = "", ""
+    try:
+        if isinstance(proc, subprocess.Popen):
+            out, err = proc.communicate(timeout=5)
+        else:
+            out, err = proc.get_output()
+    except Exception:
+        pass
+    if timed_out:
+        return -2, out, f"délai dépassé ({max(int(time_s) + 40, 60)} s) : pas de réponse du serveur iperf3", False
+    rc = proc.poll()
+    return (rc if rc is not None else -1), out or "", err or "", killed
+
+
+def _wait_iface_in_init_net(iface: str, timeout_s: float = 5.0) -> bool:
+    """Attend de façon synchrone que `iface` réapparaisse dans `/sys/class/net/` (init_net)."""
+    deadline = time.time() + timeout_s
+    path = f"/sys/class/net/{iface}"
+    while time.time() < deadline:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.1)
+    return os.path.exists(path)
+
+
+def _return_iface_from_netns(iface: str, ns_name: str, moved: bool) -> None:
+    """Rapatrie de façon synchrone `iface` vers init_net (PID 1) avant de supprimer `ns_name`.
+
+    Évite la disparition asynchrone de l'interface (jusqu'à >100 s lors de `cleanup_net` sur `ip netns del`).
+    """
+    if moved:
+        for cmd, to in [
+            (["ip", "-n", ns_name, "addr", "flush", "dev", iface], 8),
+            (["ip", "-n", ns_name, "link", "set", iface, "down"], 8),
+            (["ip", "-n", ns_name, "link", "set", iface, "netns", "1"], 10),
+        ]:
+            try:
+                _run_net_priv(cmd, timeout=to)
+            except Exception:
+                pass
+        _wait_iface_in_init_net(iface, timeout_s=5.0)
+        try:
+            _run_net_priv(["ip", "link", "set", iface, "up"], timeout=8)
+        except Exception:
+            pass
+    try:
+        _run_net_priv(["ip", "netns", "del", ns_name], timeout=10)
+    except Exception:
+        pass
+
+
 @with_fault_watch
 def bench_net_iperf_loopback(
     iface_a: str = "",
@@ -549,10 +661,13 @@ def bench_net_iperf_loopback(
 ) -> BenchmarkResult:
     """Test réseau physique port-à-port entre deux ports Ethernet locaux (ex. `ens1f2np2 ↔ ens1f3np3`).
 
-    Isole temporairement `iface_b` et `iperf3 -s` dans un network namespace Linux (`ip netns`) afin
-    que le trafic traverse réellement le câble DAC/fibre (jamais la boucle interne `lo`).
-    Protège la route par défaut et la session SSH, relève les erreurs matérielles NIC avant/après
-    et nettoie systématiquement le namespace et l'IP temporaire en `finally`.
+    Isole temporairement les ports dans des network namespaces Linux (`ip netns`) afin que le trafic
+    traverse réellement le câble DAC/fibre (jamais la boucle interne `lo`) et que NetworkManager ne
+    réinitialise pas les IP temporaires pendant le test :
+    - Si `iface_a` n'est pas protégé (cas normal) : double isolation `ns_a` (`iface_a` + client) et `ns_b` (`iface_b` + serveur).
+    - Si `iface_a` porte la route par défaut ou SSH : `iface_a` reste dans `init_net` (avec `nmcli managed no` temporaire si géré par NM) et seul `iface_b` est isolé dans `ns_b`.
+    Protège toujours `iface_b` contre tout déplacement s'il porte la route par défaut ou SSH, relève les
+    erreurs matérielles NIC avant/après et rapatrie de façon synchrone les interfaces vers `netns 1` en `finally`.
     """
     t0 = time.time()
     mode = (mode or "tcp_bidir").strip().lower()
@@ -594,7 +709,7 @@ def bench_net_iperf_loopback(
     if not is_root():
         ok_priv, err_priv = ensure_elevated_session()
         if not ok_priv:
-            msg = f"Privilèges administrateur requis pour isoler {iface_b} dans un network namespace : {err_priv}"
+            msg = f"Privilèges administrateur requis pour isoler les ports dans un network namespace : {err_priv}"
             return BenchmarkResult(name, "Réseau", None, "Mbit/s", time.time() - t0, msg, status="error",
                                    metrics={"erreur": msg, "iface_a": iface_a, "iface_b": iface_b}, notes=msg[:220])
 
@@ -606,18 +721,21 @@ def bench_net_iperf_loopback(
         port, time_s, parallel = 5201, 30, 4
 
     ip_a, ip_b, prefix = _pick_loopback_subnet()
-    ns_name = f"bs_lb_{os.getpid()}_{int(time.time()) % 100000}"
+    ns_tag = f"bs_lb_{os.getpid()}_{int(time.time()) % 100000}"
+    isolate_a = iface_a not in protected
+    ns_a = f"{ns_tag}_a" if isolate_a else ""
+    ns_b = f"{ns_tag}_b"
 
     metrics = {
         "iface_a": iface_a,
         "iface_b": iface_b,
         "mode": mode,
         "subnet": f"{ip_a}/{prefix} ↔ {ip_b}/{prefix}",
-        "netns": ns_name,
+        "netns": f"{ns_a} ↔ {ns_b}" if isolate_a else ns_b,
         "port": port,
         "time_s": time_s,
         "parallel": parallel,
-        "isolation_netns": True,
+        "isolation_netns": "double" if isolate_a else "single",
     }
     speed_a = _read_iface_speed_mbps(iface_a)
     speed_b = _read_iface_speed_mbps(iface_b)
@@ -626,11 +744,16 @@ def bench_net_iperf_loopback(
     if speed_b:
         metrics["iface_b_speed_mbps"] = speed_b
 
+    hwmon_dirs = _resolve_nic_hwmon_dirs([iface_a, iface_b])
     before_a = _read_iface_counters(iface_a)
     before_b = _read_iface_counters(iface_b)
 
-    ns_created = False
-    ip_a_added = False
+    ns_a_created = False
+    iface_a_moved = False
+    ns_b_created = False
+    iface_b_moved = False
+    ip_a_added_init = False
+    nm_unmanaged_a = False
     srv_proc = None
     temp_series = {"t": []}
     temp_stop = threading.Event()
@@ -639,7 +762,7 @@ def bench_net_iperf_loopback(
     def _poll_nic_temps():
         while not temp_stop.is_set():
             dt = round(time.time() - t0, 1)
-            readings = _read_nic_temps([iface_a, iface_b])
+            readings = _read_nic_temps([iface_a, iface_b], hwmon_dirs=hwmon_dirs)
             if readings:
                 temp_series["t"].append(dt)
                 pt = {"t": dt}
@@ -663,53 +786,83 @@ def bench_net_iperf_loopback(
 
     after_a = {}
     after_b = {}
-    cmd = ["iperf3", "-c", ip_b, "-B", ip_a, "-p", str(port), "-t", str(time_s), "-P", str(parallel), "-J"]
+    base_client_cmd = ["iperf3", "-c", ip_b, "-B", ip_a, "-p", str(port), "-t", str(time_s), "-P", str(parallel), "-J"]
     if mode == "tcp_bidir":
-        cmd.append("--bidir")
+        base_client_cmd.append("--bidir")
     elif mode == "udp":
         bw = (bandwidth or "0").strip()
-        cmd += ["-u", "-b", bw]
+        base_client_cmd += ["-u", "-b", bw]
         metrics["bandwidth"] = bw
-    metrics["command"] = " ".join(cmd)
+    client_cmd = (["ip", "netns", "exec", ns_a] + base_client_cmd) if isolate_a else base_client_cmd
+    metrics["command"] = " ".join(client_cmd)
 
     try:
+        # 1) Isolation de Port B (serveur) dans ns_b
         if cb:
-            cb(5, f"Isolation de {iface_b} dans le namespace {ns_name}…")
-        r = _run_net_priv(["ip", "netns", "add", ns_name], timeout=10)
+            cb(5, f"Isolation de {iface_b} dans le namespace {ns_b}…")
+        r = _run_net_priv(["ip", "netns", "add", ns_b], timeout=10)
         if not r or r.returncode != 0:
-            return _fail_setup("ip netns add", r)
-        ns_created = True
+            return _fail_setup("ip netns add (Port B)", r)
+        ns_b_created = True
 
-        r = _run_net_priv(["ip", "link", "set", iface_b, "netns", ns_name], timeout=10)
+        r = _run_net_priv(["ip", "link", "set", iface_b, "netns", ns_b], timeout=10)
         if not r or r.returncode != 0:
             return _fail_setup(f"déplacement de {iface_b}", r)
+        iface_b_moved = True
 
         for step_desc, scmd in [
-            ("lo up dans netns", ["ip", "-n", ns_name, "link", "set", "lo", "up"]),
-            (f"IP {ip_b}/{prefix} sur {iface_b}", ["ip", "-n", ns_name, "addr", "add", f"{ip_b}/{prefix}", "dev", iface_b]),
-            (f"{iface_b} up", ["ip", "-n", ns_name, "link", "set", iface_b, "up"]),
+            ("lo up dans ns_b", ["ip", "-n", ns_b, "link", "set", "lo", "up"]),
+            (f"IP {ip_b}/{prefix} sur {iface_b}", ["ip", "-n", ns_b, "addr", "add", f"{ip_b}/{prefix}", "dev", iface_b]),
+            (f"{iface_b} up", ["ip", "-n", ns_b, "link", "set", iface_b, "up"]),
         ]:
             r = _run_net_priv(scmd, timeout=10)
             if not r or r.returncode != 0:
                 return _fail_setup(step_desc, r)
 
-        r = _run_net_priv(["ip", "addr", "add", f"{ip_a}/{prefix}", "dev", iface_a], timeout=10)
-        if not r or r.returncode != 0:
-            return _fail_setup(f"IP {ip_a}/{prefix} sur {iface_a}", r)
-        ip_a_added = True
+        # 2) Configuration de Port A (client) : isolé dans ns_a (idéal, zéro conflit NetworkManager) ou init_net protégé
+        if isolate_a:
+            if cb:
+                cb(9, f"Isolation de {iface_a} dans le namespace {ns_a}…")
+            r = _run_net_priv(["ip", "netns", "add", ns_a], timeout=10)
+            if not r or r.returncode != 0:
+                return _fail_setup("ip netns add (Port A)", r)
+            ns_a_created = True
 
-        r = _run_net_priv(["ip", "link", "set", iface_a, "up"], timeout=10)
-        if not r or r.returncode != 0:
-            return _fail_setup(f"{iface_a} up", r)
+            r = _run_net_priv(["ip", "link", "set", iface_a, "netns", ns_a], timeout=10)
+            if not r or r.returncode != 0:
+                return _fail_setup(f"déplacement de {iface_a}", r)
+            iface_a_moved = True
 
-        # Attente de la négociation du lien physique (jusqu'à 5 s)
+            for step_desc, scmd in [
+                ("lo up dans ns_a", ["ip", "-n", ns_a, "link", "set", "lo", "up"]),
+                (f"IP {ip_a}/{prefix} sur {iface_a}", ["ip", "-n", ns_a, "addr", "add", f"{ip_a}/{prefix}", "dev", iface_a]),
+                (f"{iface_a} up", ["ip", "-n", ns_a, "link", "set", iface_a, "up"]),
+            ]:
+                r = _run_net_priv(scmd, timeout=10)
+                if not r or r.returncode != 0:
+                    return _fail_setup(step_desc, r)
+        else:
+            if _is_nm_managed(iface_a):
+                r_nm = _run_net_priv(["nmcli", "dev", "set", iface_a, "managed", "no"], timeout=8)
+                if r_nm and r_nm.returncode == 0:
+                    nm_unmanaged_a = True
+            r = _run_net_priv(["ip", "addr", "add", f"{ip_a}/{prefix}", "dev", iface_a], timeout=10)
+            if not r or r.returncode != 0:
+                return _fail_setup(f"IP {ip_a}/{prefix} sur {iface_a}", r)
+            ip_a_added_init = True
+
+            r = _run_net_priv(["ip", "link", "set", iface_a, "up"], timeout=10)
+            if not r or r.returncode != 0:
+                return _fail_setup(f"{iface_a} up", r)
+
+        # 3) Attente de la négociation du lien physique (jusqu'à 5 s)
         if cb:
             cb(12, f"Attente du lien physique {iface_a} ↔ {iface_b}…")
         deadline_link = time.time() + 5.0
         while time.time() < deadline_link:
             if kill_event and kill_event.is_set():
                 break
-            car = _read_iface_carrier(iface_a)
+            car = _read_iface_carrier(iface_a, netns=ns_a if isolate_a else "")
             if car is True:
                 break
             time.sleep(0.25)
@@ -719,51 +872,54 @@ def bench_net_iperf_loopback(
                                    status="stopped", notes="arrêté avant le lancement",
                                    metrics=metrics, system_info=get_system_info(), command=metrics["command"])
 
-        # Démarrage du serveur iperf3 isolé dans le netns
+        # 4) Démarrage du serveur iperf3 isolé dans ns_b
         if cb:
-            cb(16, f"Démarrage de iperf3 -s dans {ns_name} ({ip_b}:{port})…")
-        srv_cmd = ["ip", "netns", "exec", ns_name, "iperf3", "-s", "-B", ip_b, "-p", str(port)]
+            cb(16, f"Démarrage de iperf3 -s dans {ns_b} ({ip_b}:{port})…")
+        srv_cmd = ["ip", "netns", "exec", ns_b, "iperf3", "-s", "-B", ip_b, "-p", str(port)]
         srv_proc = _start_net_priv_server(srv_cmd)
         time.sleep(0.6)
         if srv_proc.poll() is not None:
-            msg = f"Le serveur iperf3 isolé dans {ns_name} s'est arrêté immédiatement (port {port} occupé ?)."
+            msg = f"Le serveur iperf3 isolé dans {ns_b} s'est arrêté immédiatement (port {port} occupé ?)."
             metrics["erreur"] = msg
             return BenchmarkResult(name, "Réseau", None, "Mbit/s", time.time() - t0, msg,
                                    status="error", metrics=metrics, system_info=get_system_info(),
                                    notes=msg, command=metrics["command"])
 
-        # Sondage thermique NIC en arrière-plan
+        # 5) Sondage thermique NIC en arrière-plan
         temp_thread = threading.Thread(target=_poll_nic_temps, daemon=True)
         temp_thread.start()
 
         if cb:
             cb(20, f"iperf3 {mode_lbl} : {iface_a} ({ip_a}) ↔ {iface_b} ({ip_b}) ({time_s} s)…")
-        rc, out, err, killed = _iperf3_run(cmd, time_s, kill_event)
+        if isolate_a:
+            rc, out, err, killed = _iperf3_run_netns(client_cmd, time_s, kill_event)
+        else:
+            rc, out, err, killed = _iperf3_run(client_cmd, time_s, kill_event)
         dur = time.time() - t0
         raw = out or err
 
-        # Relevé des compteurs matériels avant destruction du namespace
-        after_a = _read_iface_counters(iface_a)
-        after_b = _read_iface_counters(iface_b, netns=ns_name)
+        # 6) Relevé des compteurs matériels avant rapatriement / destruction des namespaces
+        after_a = _read_iface_counters(iface_a, netns=ns_a if isolate_a else "")
+        after_b = _read_iface_counters(iface_b, netns=ns_b)
     finally:
         temp_stop.set()
         if temp_thread and temp_thread.is_alive():
             temp_thread.join(timeout=2.0)
         _stop_net_priv_server(srv_proc)
-        if ip_a_added:
+        if ip_a_added_init:
             try:
                 _run_net_priv(["ip", "addr", "del", f"{ip_a}/{prefix}", "dev", iface_a], timeout=8)
             except Exception:
                 pass
-        if ns_created:
+        if nm_unmanaged_a:
             try:
-                _run_net_priv(["ip", "netns", "del", ns_name], timeout=10)
+                _run_net_priv(["nmcli", "dev", "set", iface_a, "managed", "yes"], timeout=8)
             except Exception:
                 pass
-            try:
-                _run_net_priv(["ip", "link", "set", iface_b, "up"], timeout=8)
-            except Exception:
-                pass
+        if ns_a_created:
+            _return_iface_from_netns(iface_a, ns_a, moved=iface_a_moved)
+        if ns_b_created:
+            _return_iface_from_netns(iface_b, ns_b, moved=iface_b_moved)
 
     # Calcul des deltas d'erreurs matérielles NIC sur les deux ports
     nic_err_total = 0

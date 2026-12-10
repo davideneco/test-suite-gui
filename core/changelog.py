@@ -2,6 +2,15 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.37 — correction boucle réseau port-à-port (conflit NetworkManager &amp; rapatriement synchrone <tt>netns 1</tt>) :</b> "
+    "correction de deux bugs terrain observés sur Ubuntu 24.04 (Intel X710 en lien direct sans DHCP) dans <tt>core/bench_net.py</tt> (<tt>bench_net_iperf_loopback</tt>). "
+    "(1) <b>Fin des timeouts causés par NetworkManager :</b> lorsque <tt>iface_a</tt> n’est ni la route par défaut ni l’interface SSH, "
+    "les <b>deux</b> ports (<tt>iface_a</tt> et <tt>iface_b</tt>) sont désormais isolés dans deux <tt>network namespaces</tt> dédiés (<tt>ns_a</tt> pour le client <tt>iperf3 -c</tt>, <tt>ns_b</tt> pour le serveur <tt>iperf3 -s</tt>) "
+    "afin que NetworkManager ne puisse plus réinitialiser l’IP temporaire pendant le test ; en repli (si <tt>iface_a</tt> reste dans <tt>init_net</tt>), "
+    "BenchSuite bascule temporairement <tt>nmcli dev set &lt;iface_a&gt; managed no</tt> puis restaure <tt>managed yes</tt> en <tt>finally</tt> (<tt>nmcli</tt> ajouté à <tt>core/priv_helper.py</tt>). "
+    "(2) <b>Fin de la disparition de l’interface après le test :</b> avant <tt>ip netns del</tt>, chaque interface est désormais vidée (<tt>addr flush</tt>), mise <tt>down</tt>, "
+    "rapatriée de façon <b>synchrone</b> vers <tt>init_net</tt> (<tt>ip -n &lt;ns&gt; link set &lt;iface&gt; netns 1</tt>), attendue dans <tt>/sys/class/net/</tt> (jusqu’à 5 s) puis remontée <tt>up</tt>. "
+    "Les sondes thermiques NIC (<tt>hwmon</tt>) sont résolues sur le chemin PCI avant déplacement pour rester lisibles pendant tout le burn.",
     "<b>Version 1.0.36 — test réseau physique port-à-port entre 2 ports locaux (isolation <tt>netns</tt>) :</b> "
     "nouveau test <b>Réseau — Boucle port-à-port (2 ports locaux)</b> (<tt>net_iperf_loopback</tt> dans <tt>core/bench_net.py</tt>, <tt>core/benchmarks.py</tt>, <tt>main.py</tt>, <tt>clitui/commands.py</tt>) "
     "permettant de bencher directement deux ports Ethernet de la même machine reliés par câble DAC/fibre (ex. <tt>ens1f2np2 ↔ ens1f3np3</tt>) sans passer par la boucle interne <tt>lo</tt>. "
