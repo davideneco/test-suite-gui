@@ -8,6 +8,7 @@
 ./cli.py ram 30m          # burn mémoire        (mix 30m = CPU + RAM ensemble)
 ./cli.py fio perf <dossier-de-données>   # stockage : profil ou onglet (perf lat stab heat endu app hdd) sur un disque de DONNÉES
 ./cli.py gpu oclburn 10m  # test GPU            (./cli.py gpu = liste des tests GPU)
+./cli.py net loopback <portA> <portB> [30s] [mode=tcp_bidir|tcp|udp] [parallel=4]   # boucle physique entre 2 ports locaux (isolation netns automatique, zéro lo)
 ./cli.py net serveur      # cette machine fait serveur iperf3 (affiche l'IP à donner, les commandes de pare-feu)
 ./cli.py net client <IP-du-serveur>    # test iperf3 vers l'autre machine
 ./cli.py net client <IP-du-serveur> bind=<IP-de-ce-PC>   # idem, en forçant le port d'envoi (adresse locale du port, iperf3 -B)

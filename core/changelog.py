@@ -2,6 +2,14 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.36 — test réseau physique port-à-port entre 2 ports locaux (isolation <tt>netns</tt>) :</b> "
+    "nouveau test <b>Réseau — Boucle port-à-port (2 ports locaux)</b> (<tt>net_iperf_loopback</tt> dans <tt>core/bench_net.py</tt>, <tt>core/benchmarks.py</tt>, <tt>main.py</tt>, <tt>clitui/commands.py</tt>) "
+    "permettant de bencher directement deux ports Ethernet de la même machine reliés par câble DAC/fibre (ex. <tt>ens1f2np2 ↔ ens1f3np3</tt>) sans passer par la boucle interne <tt>lo</tt>. "
+    "(1) <b>Isolation automatique &amp; nettoyage garanti :</b> BenchSuite crée un <tt>network namespace</tt> temporaire sur un sous-réseau RFC 2544 (<tt>198.18.x.x/30</tt>), "
+    "y isole le Port B avec <tt>iperf3 -s</tt>, lance le burn (<b>TCP bidirectionnel <tt>--bidir</tt></b> par défaut, TCP ou UDP) depuis le Port A, puis nettoie systématiquement le namespace et l’IP temporaire en <tt>finally</tt>. "
+    "(2) <b>Sécurité &amp; erreurs matérielles :</b> refus automatique de déplacer l’interface de la route par défaut ou de la session <tt>SSH_CONNECTION</tt> ; "
+    "relevé avant/après des compteurs d’erreurs NIC (<tt>rx_errors</tt>, <tt>tx_errors</tt>, <tt>rx_crc_errors</tt>, <tt>dropped</tt>, <tt>carrier_changes</tt>), sondes thermiques NIC (<tt>hwmon</tt>) et courbe <tt>net_mbps</tt> conservée même sur erreur. "
+    "(3) <b>UI &amp; CLI :</b> deux listes déroulantes cliquables des ports physiques dans l’interface GTK4, et commande courte <tt>./cli.py net loopback &lt;portA&gt; &lt;portB&gt;</tt>.",
     "<b>Version 1.0.35 — viewer Windows : prise en compte de l’arborescence des dossiers &amp; rapports HTML seuls :</b> "
     "mise à jour de <tt>windows_viewer/benchsuite_viewer.py</tt> pour exploiter les dossiers dans lesquels les tests sont classés. "
     "(1) <b>Arborescence &amp; filtrage par dossier :</b> nouveau panneau latéral cliquable <b>📁 Dossiers</b>, menu déroulant et case <i>Sous-dossiers</i> "

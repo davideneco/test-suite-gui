@@ -129,6 +129,7 @@ from core.bench_net import (  # noqa: F401
     _iperf3_hint,
     _iperf3_loopback,
     _iperf3_run,
+    bench_net_iperf_loopback,
     bench_net_iperf_tcp,
     bench_net_iperf_udp,
 )
@@ -985,6 +986,10 @@ CATALOG = [
          desc="Bande passante et calcul générique via Vulkan",
          requires=["vkpeak"], fn=bench_vkpeak,
          params={"target_gpus": "", "extra_args": "", "time_s": 0}),
+    dict(id="net_iperf_loopback", name="Réseau — Boucle port-à-port (2 ports locaux)", category="Réseau",
+         desc="Burn/test physique entre 2 ports Ethernet locaux reliés par câble DAC/fibre (isolation automatique netns, zéro boucle lo, compteurs erreurs NIC)",
+         requires=["iperf3", "ip"], fn=bench_net_iperf_loopback,
+         params={"iface_a": "", "iface_b": "", "mode": "tcp_bidir", "port": 5201, "time_s": 30, "parallel": 4, "bandwidth": "0"}),
     dict(id="net_iperf_tcp", name="Réseau iperf3 TCP", category="Réseau",
          desc="Débit TCP vers un serveur iperf3 (autre machine : page « Serveur iperf3 » ou `iperf3 -s`), retransmissions",
          requires=["iperf3"], fn=bench_net_iperf_tcp,

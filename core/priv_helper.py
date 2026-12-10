@@ -58,6 +58,8 @@ _ALLOWED_BINARIES = frozenset({
     "xpu-smi",
     "lspci",
     "ethtool",
+    "ip",
+    "iperf3",
     "modprobe",
     "systemctl",
     "turbostat",

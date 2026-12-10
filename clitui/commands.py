@@ -227,11 +227,26 @@ def dispatch(argv: List[str], cli) -> int:
                 print(f"{cli.TermColor.RED}✗ {err}{cli.TermColor.RESET}")
                 return cli.EXIT_USAGE
             return run.launch(cli, [item], parsed)
+        if sub in ("loopback", "boucle", "local"):
+            if len(r) < 2:
+                print(f"{cli.TermColor.RED}✗ indiquez les deux ports Ethernet locaux : ./cli.py net loopback <portA> <portB> [30s] [mode=tcp_bidir|tcp|udp]{cli.TermColor.RESET}")
+                return cli.EXIT_USAGE
+            item = find_item("net_iperf_loopback")
+            keys = [p.key for p in item.params]
+            if "iface_a" in keys:
+                item.params[keys.index("iface_a")].value = r[0]
+            if "iface_b" in keys:
+                item.params[keys.index("iface_b")].value = r[1]
+            ok, err = _apply(item, r[2:])
+            if not ok:
+                print(f"{cli.TermColor.RED}✗ {err}{cli.TermColor.RESET}")
+                return cli.EXIT_USAGE
+            return run.launch(cli, [item], parsed)
         if sub in ("ports", "port", "cartes"):
             num = next((int(t) for t in r if t.isdigit()), None)
             net = next((t.split("=", 1)[1] for t in r if t.startswith("reseau=")), None)
             return run.show_ports(cli, num, net)
-        print(f"{cli.TermColor.RED}✗ « net {sub} » inconnu : net client <IP> · net serveur · net ports{cli.TermColor.RESET}")
+        print(f"{cli.TermColor.RED}✗ « net {sub} » inconnu : net loopback <portA> <portB> · net client <IP> · net serveur · net ports{cli.TermColor.RESET}")
         return cli.EXIT_USAGE
     print(HELP)
     return cli.EXIT_USAGE

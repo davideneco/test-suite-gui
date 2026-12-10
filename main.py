@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.35"
+VERSION    = "1.0.36"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -1412,6 +1412,81 @@ class BenchPage(Gtk.Box):
             info.set_halign(Gtk.Align.START); info.set_wrap(True)
             grid.attach(info, 0, r, 2, 1)
 
+        # ── Reseau boucle port-a-port (2 ports locaux, netns) ───────────────
+        elif bid == "net_iperf_loopback":
+            def _eth_port_pairs():
+                items = []
+                try:
+                    from core import iperf_server as isrv
+                    for p in isrv.ethernet_ports():
+                        if p.get("usb"):
+                            continue
+                        st_txt = "UP" if p.get("link") is True else ("DOWN" if p.get("link") is False else "?")
+                        spd = f"{p['speed_mbps']} Mb/s" if p.get("speed_mbps") else "vitesse ?"
+                        drv = f" · {p['driver']}" if p.get("driver") else ""
+                        items.append((f"{p['iface']} — {st_txt} · {spd}{drv}", p["iface"]))
+                except Exception:
+                    pass
+                return items or [("Aucun port Ethernet physique détecté", "")]
+
+            pairs = _eth_port_pairs()
+            def_a = pairs[0][0]
+            def_b = pairs[1][0] if len(pairs) > 1 else pairs[0][0]
+            dd_a = self._dropdown_map(pairs, default_label=def_a)
+            dd_b = self._dropdown_map(pairs, default_label=def_b)
+            dd_a.set_tooltip_text("Port Ethernet côté client iperf3 (reste dans le namespace principal).")
+            dd_b.set_tooltip_text("Port Ethernet côté serveur iperf3 (isolé temporairement dans un network namespace, puis restitué automatiquement).")
+
+            def _refresh_eth_ports(_btn=None):
+                new_pairs = _eth_port_pairs()
+                labels = [lab for lab, _v in new_pairs]
+                for idx_dd, dd in enumerate((dd_a, dd_b)):
+                    dd.set_model(Gtk.StringList.new(labels))
+                    dd._value_map = dict(new_pairs)
+                    dd.set_selected(min(idx_dd, len(labels) - 1))
+
+            box_a = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            box_a.append(dd_a)
+            btn_ref = Gtk.Button(label="↻")
+            btn_ref.set_tooltip_text("Actualiser la liste des ports Ethernet physiques")
+            btn_ref.connect("clicked", _refresh_eth_ports)
+            box_a.append(btn_ref)
+            self._pw["iface_a"] = dd_a; self._row(grid, r, "Port A (client) :", box_a); r += 1
+
+            self._pw["iface_b"] = dd_b; self._row(grid, r, "Port B (serveur isolé) :", dd_b); r += 1
+
+            dd_mode = self._dropdown_map([
+                ("TCP bidirectionnel — chauffe & charge max (--bidir)", "tcp_bidir"),
+                ("TCP unidirectionnel (Port A → Port B)", "tcp"),
+                ("UDP (débit, gigue, pertes)", "udp"),
+            ])
+            self._pw["mode"] = dd_mode; self._row(grid, r, "Mode :", dd_mode); r += 1
+
+            w3 = self._spin(1, 86400, 1, 30)
+            self._pw["time_s"] = w3; self._row(grid, r, "Durée (s) :", w3); r += 1
+
+            w4 = self._spin(1, 128, 1, 4)
+            self._pw["parallel"] = w4; self._row(grid, r, "Flux parallèles :", w4); r += 1
+
+            bw = self._entry("0")
+            bw.set_placeholder_text("UDP uniquement : ex. 1G, 10G, 0 = illimité")
+            self._pw["bandwidth"] = bw; self._row(grid, r, "Bande passante UDP :", bw); r += 1
+
+            w2 = self._spin(1, 65535, 1, 5201)
+            self._pw["port"] = w2; self._row(grid, r, "Port :", w2); r += 1
+
+            info = Gtk.Label()
+            info.set_markup(
+                '<span foreground="#6c7086" size="small">'
+                'Reliez Port A et Port B par un câble DAC/fibre. BenchSuite isole temporairement Port B '
+                'dans un <tt>netns</tt> (sous-réseau RFC 2544 temporaire) pour forcer un vrai trafic physique '
+                'sans passer par <tt>lo</tt>, relève les erreurs NIC et nettoie tout à la fin. '
+                'L’interface SSH / route par défaut est protégée.'
+                '</span>'
+            )
+            info.set_halign(Gtk.Align.START); info.set_wrap(True)
+            grid.attach(info, 0, r, 2, 1)
+
         # ── Reseau iperf3 TCP ───────────────────────────────────────────────
         elif bid == "net_iperf_tcp":
             w = self._entry("127.0.0.1")
@@ -2243,7 +2318,7 @@ _NAV_ORDER = ["cpu_stress", "ram_stream",
               "storage_fio_nvme", "storage_fio_hdd",
               "gpu_burn", "gpu_fryer", "gpu_oclburn", "gpu_dcgm", "gpu_vram_test",
               "gpu_clpeak", "gpu_vkpeak", "gpu_vram_bw", "gpu_nvbandwidth",
-              "net_iperf_tcp", "net_iperf_udp"]
+              "net_iperf_loopback", "net_iperf_tcp", "net_iperf_udp"]
 
 # Sous-groupes du menu pour les catégories chargées (GPU : 9 tests + 2 pages de configuration).
 _NAV_SUB = {"GPU": {"gpu_burn": "Chauffe / stabilité", "gpu_fryer": "Chauffe / stabilité", "gpu_oclburn": "Chauffe / stabilité",
