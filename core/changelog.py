@@ -2,6 +2,12 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.39 — renommage des courbes directement dans les rapports HTML :</b> "
+    "il est désormais possible de renommer n’importe quelle courbe d’un rapport HTML déjà généré (<tt>exporters/html_report.py</tt>) "
+    "via le bouton <b>✏ Renommer les courbes</b> ou l’icône <b>✎</b> sur chaque élément de légende (séries temporelles et barres scalaires). "
+    "Les noms personnalisés mettent à jour instantanément la légende, les cartes de statistiques, les infobulles, les captures PNG/presse-papiers et la vue <i>Comparaison HTML</i> ; "
+    "un bouton <b>↺</b> rétablit le nom d’origine, les modifications sont mémorisées dans <tt>localStorage</tt> et enregistrées définitivement dans le fichier via <b>💾 Enregistrer le HTML</b> "
+    "(champ <tt>metrics.series_labels</tt>, compatible avec <tt>./cli.py --optimize-html</tt> sur d’anciens rapports).",
     "<b>Version 1.0.38 — nommage cohérent CPU0 / CPU1 dans les rapports HTML et PDF :</b> "
     "correction de l’affichage des séries multi-sockets dans <tt>exporters/html_report.py</tt> et <tt>exporters/common.py</tt> : "
     "les séries <tt>series_temp</tt> / <tt>series_temp_s1</tt> (ainsi que puissance, fréquence et charge) s’affichent désormais de façon uniforme "

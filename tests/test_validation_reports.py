@@ -641,6 +641,87 @@ console.log('NODE_VALIDATION_OK');
             self.assertIn("CPU0 — fréquence", out["freqs"])
             self.assertIn("CPU1 — fréquence", out["freqs"])
 
+    def test_html_interactive_series_renaming_in_node(self):
+        """Vérifie que l'utilisateur peut renommer les courbes dans le rapport HTML,
+        que les noms sont stockés dans metrics.series_labels / localStorage,
+        qu'un nom vide rétablit le nom par défaut et que le script HTML est valide."""
+        import shutil
+        import subprocess
+        from pathlib import Path
+        from exporters.html_report import export_html
+
+        cpu_res = BenchmarkResult(
+            name="CPU · Cœurs physiques — Rapide (30 min)",
+            category="CPU + RAM",
+            score=120000.0, unit="bogo-ops/s", duration_s=1800.0, raw_output="", status="ok",
+            metrics={
+                "series_t": [0.0, 10.0, 20.0],
+                "series_temp": [72.1, 90.5, 93.5],
+                "series_temp_s1": [70.0, 84.0, 84.8],
+            },
+        )
+        html_path = export_html([cpu_res], self.tmp, {"system_name": "srv-rename"}, {})
+        doc = Path(html_path).read_text(encoding="utf-8")
+
+        self.assertIn('id="renameSeriesBtn"', doc)
+        self.assertIn('id="seriesRenamePanel"', doc)
+        self.assertIn("restoreSeriesLabels();buildMainChart();", doc)
+
+        node = shutil.which("node")
+        if not node:
+            return
+
+        # 1. Vérifier la syntaxe JS complète du script principal
+        scripts = re.findall(
+            r'<script(?![^>]*\bsrc=)(?![^>]*id="payload")(?![^>]*id="elecData")[^>]*>(.*?)</script>',
+            doc,
+            re.S,
+        )
+        self.assertTrue(scripts, "Bloc script principal introuvable dans le HTML")
+        main_script = scripts[-1]
+        script_file = os.path.join(self.tmp, "full_report_script.js")
+        with open(script_file, "w", encoding="utf-8") as f:
+            f.write(main_script)
+        chk = subprocess.run([node, "--check", script_file], capture_output=True, text=True, timeout=10)
+        self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
+        # 2. Exécuter setSeriesCustomLabel + restoreSeriesLabels + groupSeries
+        m_pay = re.search(r'<script[^>]*id="payload"[^>]*>(.*?)</script>', doc, re.S)
+        self.assertIsNotNone(m_pay)
+        payload_js = m_pay.group(1).replace("<\\/", "</")
+        idx_start = doc.find("const METRIC_GROUPS=")
+        idx_end = doc.find("function renderLegend(", idx_start)
+        snippet = doc[idx_start:idx_end]
+        js_test = (
+            f"const payload = {payload_js};\n"
+            "const SERIES_LABEL_STORAGE_KEY = 'test_series_labels';\n"
+            "const _store = {};\n"
+            "const localStorage = { getItem: k => _store[k] || null, setItem: (k, v) => { _store[k] = String(v); } };\n"
+            f"{snippet}\n"
+            "setSeriesCustomLabel(0, 'series.series_temp', 'CPU Principal');\n"
+            "setSeriesCustomLabel(0, 'series_temp_s1', 'CPU Secondaire');\n"
+            "const afterRename = groupSeries(payload.results[0], 'temp').series.map(s => s.label);\n"
+            "const savedMap = Object.assign({}, payload.results[0].metrics.series_labels);\n"
+            "// Simuler un rechargement depuis localStorage\n"
+            "delete payload.results[0].metrics.series_labels;\n"
+            "restoreSeriesLabels();\n"
+            "const afterRestore = groupSeries(payload.results[0], 'temp').series.map(s => s.label);\n"
+            "// Réinitialisation d'une courbe\n"
+            "setSeriesCustomLabel(0, 'series.series_temp', '');\n"
+            "const afterReset = groupSeries(payload.results[0], 'temp').series.map(s => s.label);\n"
+            "console.log(JSON.stringify({afterRename, savedMap, afterRestore, afterReset}));\n"
+        )
+        p = subprocess.run([node, "-e", js_test], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p.returncode, 0, msg=p.stderr)
+        out = json.loads(p.stdout)
+        self.assertIn("CPU Principal", out["afterRename"])
+        self.assertIn("CPU Secondaire", out["afterRename"])
+        self.assertEqual(out["savedMap"].get("series_temp"), "CPU Principal")
+        self.assertEqual(out["savedMap"].get("series_temp_s1"), "CPU Secondaire")
+        self.assertEqual(out["afterRestore"], out["afterRename"])
+        self.assertIn("CPU0 — température", out["afterReset"])
+        self.assertIn("CPU Secondaire", out["afterReset"])
+
 
 if __name__ == "__main__":
     unittest.main()
