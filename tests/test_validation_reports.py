@@ -578,6 +578,69 @@ console.log('NODE_VALIDATION_OK');
         self.assertIn("CUDA illegal memory access", doc)
         self.assertIn("net_mbps", doc)
 
+    def test_dual_socket_cpu_labels_cpu0_and_cpu1(self):
+        """Sur un serveur bi-socket, les courbes HTML et PDF doivent afficher CPU0 et CPU1
+        de façon cohérente (jamais 'CPU — température' + 'temp s1')."""
+        import shutil
+        import subprocess
+        from pathlib import Path
+        from exporters.common import _series_for_result
+        from exporters.html_report import export_html
+
+        cpu_res = BenchmarkResult(
+            name="CPU · Cœurs physiques — Rapide (30 min)",
+            category="CPU + RAM",
+            score=120000.0, unit="bogo-ops/s", duration_s=1800.0, raw_output="", status="ok",
+            metrics={
+                "series_t": [0.0, 10.0, 20.0],
+                "series_temp": [72.1, 90.5, 93.5],
+                "series_temp_s1": [70.0, 84.0, 84.8],
+                "series_power": [180.0, 240.0, 245.0],
+                "series_power_s1": [175.0, 235.0, 238.0],
+                "series_freq": [3200, 3400, 3400],
+                "series_freq_s1": [3150, 3350, 3350],
+                "series_ram_temp": [38.0, 40.0, 40.0],
+            },
+        )
+        # 1. PDF (_series_for_result)
+        pdf_ser = _series_for_result(cpu_res)
+        pdf_labels = [lbl for _k, lbl, _v in pdf_ser["series"]]
+        self.assertIn("CPU0 — Température °C", pdf_labels)
+        self.assertIn("CPU1 — Température °C", pdf_labels)
+        self.assertIn("CPU0 — Puissance W", pdf_labels)
+        self.assertIn("CPU1 — Puissance W", pdf_labels)
+
+        # 2. HTML (exécution réelle JS sous Node.js)
+        html_path = export_html([cpu_res], self.tmp, {"system_name": "srv-2s"}, {})
+        doc = Path(html_path).read_text(encoding="utf-8")
+        node = shutil.which("node")
+        if node:
+            m_pay = re.search(r'<script[^>]*id="payload"[^>]*>(.*?)</script>', doc, re.S)
+            self.assertIsNotNone(m_pay)
+            payload_js = m_pay.group(1).replace("<\\/", "</")
+            idx_fn = doc.find("const METRIC_GROUPS=")
+            idx_end = doc.find("function applicableMetrics(", idx_fn)
+            snippet = doc[idx_fn:idx_end]
+            js_test = (
+                f"const payload = {payload_js};\n"
+                f"{snippet}\n"
+                "const r = payload.results[0];\n"
+                "const temps = groupSeries(r, 'temp').series.map(s => s.label);\n"
+                "const pwrs = groupSeries(r, 'power').series.map(s => s.label);\n"
+                "const freqs = groupSeries(r, 'cpu_freq').series.map(s => s.label);\n"
+                "console.log(JSON.stringify({temps, pwrs, freqs}));\n"
+            )
+            p = subprocess.run([node, "-e", js_test], capture_output=True, text=True, timeout=10)
+            self.assertEqual(p.returncode, 0, msg=p.stderr)
+            out = json.loads(p.stdout)
+            self.assertIn("CPU0 — température", out["temps"])
+            self.assertIn("CPU1 — température", out["temps"])
+            self.assertNotIn("temp s1", out["temps"])
+            self.assertIn("CPU0 — puissance", out["pwrs"])
+            self.assertIn("CPU1 — puissance", out["pwrs"])
+            self.assertIn("CPU0 — fréquence", out["freqs"])
+            self.assertIn("CPU1 — fréquence", out["freqs"])
+
 
 if __name__ == "__main__":
     unittest.main()

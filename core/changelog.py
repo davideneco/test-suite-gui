@@ -2,6 +2,11 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.38 — nommage cohérent CPU0 / CPU1 dans les rapports HTML et PDF :</b> "
+    "correction de l’affichage des séries multi-sockets dans <tt>exporters/html_report.py</tt> et <tt>exporters/common.py</tt> : "
+    "les séries <tt>series_temp</tt> / <tt>series_temp_s1</tt> (ainsi que puissance, fréquence et charge) s’affichent désormais de façon uniforme "
+    "en <b>CPU0 — température</b> / <b>CPU1 — température</b> (et non plus « CPU — température » + « temp s1 »), "
+    "et <tt>series_freq_s1</tt> est désormais bien reconnu dans l’onglet <i>Fréquence CPU</i>.",
     "<b>Version 1.0.37 — correction boucle réseau port-à-port (conflit NetworkManager &amp; rapatriement synchrone <tt>netns 1</tt>) :</b> "
     "correction de deux bugs terrain observés sur Ubuntu 24.04 (Intel X710 en lien direct sans DHCP) dans <tt>core/bench_net.py</tt> (<tt>bench_net_iperf_loopback</tt>). "
     "(1) <b>Fin des timeouts causés par NetworkManager :</b> lorsque <tt>iface_a</tt> n’est ni la route par défaut ni l’interface SSH, "

@@ -751,11 +751,16 @@ def _series_for_result(r: BenchmarkResult):
             found.append((sk, lbl, sv))
             seen_slots.add("temp" if sk.endswith("_temp") else "power")
 
+    has_cpu1_temp = _has_pos(m.get("series_temp_s1") or s_dict.get("temp_s1"))
+    has_cpu1_power = _has_pos(m.get("series_power_s1") or s_dict.get("power_s1"))
+    is_cpu_cat = "cpu" in str(getattr(r, "category", "") or "").lower()
     candidates = [
         ("disk_temp", s_labels.get("disk_temp") or "Température Disque °C", "temp"),
         ("disk_power", s_labels.get("disk_power") or "Puissance Disque W", "power"),
-        ("series_temp", "Température °C", "temp"),
-        ("series_power", "Puissance W", "power"),
+        ("series_temp", "CPU0 — Température °C" if (is_cpu_cat or has_cpu1_temp) else "Température °C", "temp"),
+        ("series_temp_s1", "CPU1 — Température °C", "temp_s1"),
+        ("series_power", "CPU0 — Puissance W" if (is_cpu_cat or has_cpu1_power) else "Puissance W", "power"),
+        ("series_power_s1", "CPU1 — Puissance W", "power_s1"),
         ("series_freq_graphics", "Fréquence GPU MHz", "freq_g"),
         ("series_freq_memory", "Fréquence mémoire MHz", "freq_m"),
         ("ram_used_gb", "RAM utilisée Go", "ram_used"), ("ram_pct", "RAM %", "ram_pct"),
