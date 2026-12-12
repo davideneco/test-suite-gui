@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>BenchSuite-Go — Banc de validation serveur</title>
+  <link rel="stylesheet" href="/vendor/uPlot.min.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="logo">
+      <span class="logo-dot">⚡</span>
+      <div>
+        <div class="logo-title">BenchSuite-Go</div>
+        <div class="logo-sub" id="appVersion">moteur Go + uPlot</div>
+      </div>
+    </div>
+    <nav class="nav" id="sidebarNav">
+      <button type="button" class="nav-btn active" data-page="home">🏠 Accueil &amp; Matériel</button>
+      <button type="button" class="nav-btn" data-page="suites">⚡ Séquences auto</button>
+      <button type="button" class="nav-btn" data-page="cpu">🔥 CPU + RAM</button>
+      <button type="button" class="nav-btn" data-page="ssd">💿 Stockage SSD / NVMe</button>
+      <button type="button" class="nav-btn" data-page="hdd">🧲 Stockage HDD</button>
+      <button type="button" class="nav-btn" data-page="gpu">🎮 GPU (multi-marques)</button>
+      <button type="button" class="nav-btn" data-page="net">🌐 Réseau &amp; Port-à-port</button>
+      <button type="button" class="nav-btn" data-page="results">📊 Résultats &amp; Exports</button>
+      <button type="button" class="nav-btn" data-page="tools">🛠 Outils Ubuntu (apt)</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="privBadge" class="priv-pill">Vérification droits…</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="run-status">
+        <span class="dot idle" id="statusDot"></span>
+        <span id="statusText">Prêt</span>
+        <div class="progress-wrap" id="progressWrap" style="display:none"><div class="progress-bar" id="progressBar"></div></div>
+      </div>
+      <div class="top-actions">
+        <button type="button" class="btn danger" id="stopBtn" disabled onclick="stopRun()">⏹ Stopper</button>
+        <button type="button" class="btn primary" onclick="exportReports()">💾 Exporter (JSON+CSV+HTML)</button>
+        <a class="btn" href="/api/report/latest.html" target="_blank">📈 Ouvrir rapport uPlot</a>
+        <button type="button" class="btn" id="themeBtn" onclick="cycleTheme()">🌙 Sombre</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- Accueil & Matériel -->
+      <section class="page active" id="page-home">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><strong>Identité &amp; Machine</strong><button type="button" class="btn sm" onclick="refreshHardware()">🔄 Actualiser</button></div>
+            <div id="hwSummary" class="kv-grid"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><strong>Traçabilité du rapport</strong></div>
+            <div class="form-grid">
+              <label>Nom machine<input type="text" id="metaSystem"></label>
+              <label>Opérateur<input type="text" id="metaOperator" placeholder="Ex. David"></label>
+              <label>Client / Projet<input type="text" id="metaClient" placeholder="Ex. R&amp;D"></label>
+              <label>N° commande<input type="text" id="metaOrder" placeholder="Ex. P50010"></label>
+              <label>Temp. ambiante<input type="text" id="metaAmbient" placeholder="Ex. 22 °C"></label>
+            </div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card"><div class="card-head"><strong>GPU détectés</strong></div><div id="homeGpus"></div></div>
+          <div class="card"><div class="card-head"><strong>Disques &amp; Sécurité OS</strong></div><div id="homeDisks"></div></div>
+        </div>
+        <div class="card"><div class="card-head"><strong>Interfaces réseau physiques</strong></div><div id="homeNics"></div></div>
+      </section>
+
+      <!-- Séquences automatiques -->
+      <section class="page" id="page-suites">
+        <div class="card">
+          <div class="card-head"><strong>Séquences de qualification (suites/*.json)</strong></div>
+          <p class="muted">Priorité chauffe / stabilité / erreurs matérielles. Les groupes <code>parallel</code> s'exécutent simultanément en goroutines dédiées.</p>
+          <div id="suitesGrid" class="cards-grid"></div>
+        </div>
+      </section>
+
+      <!-- CPU + RAM -->
+      <section class="page" id="page-cpu">
+        <div class="card">
+          <div class="card-head"><strong>Stress CPU + RAM (stress-ng)</strong><button type="button" class="btn primary" onclick="launchStress()">▶ Lancer</button></div>
+          <div class="form-grid">
+            <label>Profil chauffe / stabilité<select id="stressProfile"></select></label>
+            <label>Durée (secondes, 0 = défaut du profil)<input type="number" id="stressTime" value="0" min="0"></label>
+            <label style="grid-column:1/-1">Options avancées CLI (optionnel)<input type="text" id="stressCustom" placeholder="Laisser vide pour utiliser le profil cliquable"></label>
+          </div>
+        </div>
+      </section>
+
+      <!-- Stockage SSD / NVMe -->
+      <section class="page" id="page-ssd">
+        <div class="card">
+          <div class="card-head"><strong>Stockage SSD / NVMe (fio)</strong><button type="button" class="btn primary" onclick="launchFio('SSD')">▶ Lancer sur SSD sélectionnés</button></div>
+          <div class="form-grid">
+            <label>Profil SSD<select id="fioSsdProfile"></select></label>
+            <label>Durée (secondes, 0 = défaut)<input type="number" id="fioSsdTime" value="0" min="0"></label>
+          </div>
+          <div style="margin-top:10px"><strong>Disques SSD / NVMe cibles (disque OS et partitions montées verrouillés)</strong><div id="ssdDiskList" class="check-grid"></div></div>
+        </div>
+      </section>
+
+      <!-- Stockage HDD -->
+      <section class="page" id="page-hdd">
+        <div class="card">
+          <div class="card-head"><strong>Stockage HDD mécanique (fio)</strong><button type="button" class="btn primary" onclick="launchFio('HDD')">▶ Lancer sur HDD sélectionnés</button></div>
+          <div class="form-grid">
+            <label>Profil HDD<select id="fioHddProfile"></select></label>
+            <label>Durée (secondes, 0 = défaut)<input type="number" id="fioHddTime" value="0" min="0"></label>
+          </div>
+          <div style="margin-top:10px"><strong>Disques HDD cibles (disque OS et partitions montées verrouillés)</strong><div id="hddDiskList" class="check-grid"></div></div>
+        </div>
+      </section>
+
+      <!-- GPU -->
+      <section class="page" id="page-gpu">
+        <div class="card">
+          <div class="card-head"><strong>Benchmarks GPU (chauffe / stabilité / erreurs)</strong><button type="button" class="btn primary" onclick="launchGpu()">▶ Lancer</button></div>
+          <div class="form-grid">
+            <label>Moteur GPU<select id="gpuBenchId">
+              <option value="gpu_oclburn">OpenCL Burn vérifié (NVIDIA / AMD / Intel)</option>
+              <option value="gpu_burn">gpu-burn (CUDA vérifié NVIDIA)</option>
+              <option value="gpu_fryer">gpu-fryer (puissance thermique max)</option>
+              <option value="gpu_dcgm">Diagnostic NVIDIA DCGM (r3)</option>
+            </select></label>
+            <label>Durée (secondes)<input type="number" id="gpuTime" value="300" min="10"></label>
+          </div>
+          <div style="margin-top:10px"><strong>GPU cibles (cliquables)</strong><div id="gpuCheckList" class="check-grid"></div></div>
+        </div>
+      </section>
+
+      <!-- Réseau -->
+      <section class="page" id="page-net">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><strong>Boucle port-à-port locale (double netns)</strong><button type="button" class="btn primary" onclick="launchNetLoopback()">▶ Lancer boucle</button></div>
+            <p class="muted">Isole les 2 ports dans 2 namespaces dédiés (évite NetworkManager) puis rapatrie de façon synchrone vers <code>netns 1</code>.</p>
+            <div class="form-grid">
+              <label>Port A (Client)<select id="netIfaceA"></select></label>
+              <label>Port B (Serveur isolé)<select id="netIfaceB"></select></label>
+              <label>Mode<select id="netLoopMode"><option value="bidir">TCP Bidirectionnel (--bidir)</option><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+              <label>Durée (s)<input type="number" id="netLoopTime" value="60" min="5"></label>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><strong>Client iperf3 distant</strong><button type="button" class="btn primary" onclick="launchNetClient()">▶ Lancer client</button></div>
+            <div class="form-grid">
+              <label>Serveur iperf3 (IP / hôte)<input type="text" id="netHost" placeholder="192.168.1.10"></label>
+              <label>Mode<select id="netClientMode"><option value="tcp">TCP</option><option value="bidir">TCP Bidirectionnel</option><option value="udp">UDP</option></select></label>
+              <label>Durée (s)<input type="number" id="netClientTime" value="60" min="5"></label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Résultats & Exports -->
+      <section class="page" id="page-results">
+        <div class="card">
+          <div class="card-head">
+            <strong>Résultats de la session</strong>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn sm" onclick="clearResults()">🗑 Vider</button>
+              <button type="button" class="btn sm primary" onclick="exportReports()">💾 Exporter tout</button>
+            </div>
+          </div>
+          <div id="exportBanner" class="muted" style="margin-bottom:8px"></div>
+          <div id="verdictMini"></div>
+          <div style="overflow-x:auto"><table id="resultsTable"><thead><tr><th>Test</th><th>Catégorie</th><th>Statut</th><th>Score</th><th>Durée</th><th>Notes</th></tr></thead><tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- Outils Ubuntu -->
+      <section class="page" id="page-tools">
+        <div class="card">
+          <div class="card-head"><strong>Outils &amp; dépendances Ubuntu (apt)</strong><button type="button" class="btn sm" onclick="refreshHardware()">🔄 Revérifier</button></div>
+          <div style="overflow-x:auto"><table id="toolsTable"><thead><tr><th>Outil</th><th>Catégorie</th><th>État</th><th>Rôle</th><th>Commande Ubuntu</th></tr></thead><tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- Panneau temps réel uPlot + Logs / Faults (toujours accessible en bas) -->
+      <div class="card live-card">
+        <div class="card-head">
+          <strong>📈 Télémétrie temps réel (uPlot) &amp; Journal surveillance pannes</strong>
+          <button type="button" class="btn sm" onclick="resetLiveChart()">↺ Effacer courbe</button>
+        </div>
+        <div id="liveLegend" class="legend-row"></div>
+        <div id="liveChartHost" class="live-chart"></div>
+        <pre id="liveLog" class="log-box">En attente de lancement…</pre>
+      </div>
+    </div>
+  </main>
+</div>
+<script src="/vendor/uPlot.iife.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

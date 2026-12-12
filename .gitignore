@@ -17,6 +17,8 @@ dist/
 *.build/
 *.dist/
 *.onefile-build/
+/benchsuite-go
+/benchsuite-go-*
 
 # Local runtime files
 .pytest_cache/

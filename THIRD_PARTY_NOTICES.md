@@ -19,6 +19,7 @@ distribution when required by that tool's license.
 | `third_party/chartjs/chart.umd.min.js` | Chart.js v4.4.1 embedded inline in HTML reports for offline viewing | MIT License |
 | `third_party/chartjs/hammer.min.js` | Hammer.js v2.0.8 gesture dependency for Chart.js zoom plugin | MIT License |
 | `third_party/chartjs/chartjs-plugin-zoom.min.js` | chartjs-plugin-zoom v2.0.1 interactive chart zoom embedded in HTML reports | MIT License |
+| `third_party/uplot/uPlot.iife.min.js` & `uPlot.min.css` | uPlot v1.6.32 high-performance canvas chart engine embedded in BenchSuite-Go live UI and HTML reports | MIT License |
 
 ## Python and UI Dependencies
 

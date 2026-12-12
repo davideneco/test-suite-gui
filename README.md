@@ -1,130 +1,101 @@
-# BenchSuite
+# BenchSuite-Go
 
-**Suite de bench et de recette matérielle pour serveurs et stations Linux — 100 % logiciels libres, utilisable à la chaîne.**
+**Édition native Go + uPlot de BenchSuite** (branche `benchsuite-go`) — banc open source de validation **chauffe / stabilité / détection de pannes matérielles** pour serveurs Linux (Ubuntu), compilé en **un seul binaire statique** sans dépendance GTK4 ni Python.
 
-BenchSuite regroupe, dans une interface GTK4/Libadwaita et en ligne de commande, les meilleurs outils open source de test (stress-ng, fio, gpu-burn, gpu-fryer, nvbandwidth, DCGM, clpeak, vkpeak, STREAM, iperf3…). Il lance les tests, surveille capteurs et pannes matérielles pendant l'exécution, rend un **verdict automatique** et produit des rapports exploitables (HTML, PDF, JSON, CSV).
-
-Version actuelle : **1.0.39**
+> La version Python/GTK4 historique reste disponible et intacte sur la branche `main`.
 
 ---
 
-## Pour qui, pour quoi
+## Pourquoi BenchSuite-Go ?
 
-- **Recette / qualification** d'une machine neuve ou réparée : une séquence de tests, un rapport, un verdict.
-- **Banc à la chaîne** : traçabilité client / n° de commande / n° de série, reprise après crash, synthèse d'un lot de machines.
-- **Diagnostic** : charge CPU/RAM/GPU/disque avec télémétrie (température, puissance, fréquences, throttling) et détection des erreurs matérielles.
-
-Cible et priorités : **Linux Ubuntu** (et dérivés Debian) en OS principal ; tests **chauffe / stabilité / erreurs** en priorité, **performance** en second temps, à la demande.
-
-Principes : compatibilité universelle (Intel, AMD, NVIDIA, ARM ; NVMe, SATA, HDD), **best-effort** (jamais de crash si un outil ou les droits root manquent : la section est masquée ou un repli est utilisé) et interface dynamique (seules les métriques détectées sont affichées).
-
----
-
-## Fonctions principales
-
-| Zone | Contenu |
-|---|---|
-| **CPU** | stress-ng en grille de profils : tous les threads / cœurs physiques × 5 min · 30 min · 4 h, single-core, AVX, profil personnalisé et CLI |
-| **RAM** | burn stress-ng (5 min · 30 min · 4 h), profil mixte CPU + RAM, bande passante **STREAM**, test mémoire logiciel |
-| **Stockage** | fio : profils NVMe/HDD, suites CrystalDiskMark, profils « pro » (JEDEC JESD219, SNIA PTS, IOMeter, OLTP, journal etcd, zones HDD, lecture complète), SMART/NVMe |
-| **GPU** | **burn OpenCL vérifié** (`oclburn`, Intel / AMD / NVIDIA : calcul + VRAM à 100 %, erreurs détectées) ; GPU Intel via **xpu-smi** (nom, mémoire, températures cœur/mémoire, puissance, fréquence, utilisation) ; gpu-burn, gpu-fryer, **DCGM** (`dcgmi diag`), nvbandwidth, bande passante et intégrité **VRAM**, clpeak (OpenCL), vkpeak (Vulkan), multi-GPU, LACT (hotspot/VRAM) |
-| **Électronique (relevé)** | pendant chaque test : tensions, courants, puissances, ventilateurs, températures de carte (BMC, capteurs carte, PMBus, RAPL) collectés et conservés dans le JSON ; **non affichés** dans les rapports HTML / PDF / CSV (drapeau `EXPORT_SEQUENCE_ELECTRONICS` dans `exporters/export.py`) |
-| **Réseau** | iperf3 TCP/UDP (débit, jitter, pertes) |
-| **Séquence automatique** | onglet pour composer des blocs de tests enchaînés ou **en parallèle** (ex. burn CPU + gpu-fryer + profil SSD en même temps), durée par test, modèles, enregistrement, courbes **température / puissance** en direct et dans les rapports |
-| **Verdict** | CONFORME / À VÉRIFIER / NON CONFORME ; règles universelles (écart entre GPU, throttling, ΔT, pannes), critères modifiables, comparaison à une machine de référence ; limite inconnue → « non évalué », jamais un échec |
-| **Sécurité** | protection du disque système (aucune écriture brute sur l'OS ni sur un disque monté), vérifications avant test (préflight) |
-| **Pannes matérielles** | surveillance en direct des Xid NVIDIA, MCE, AER, ECC, NVMe, OOM : arrêt immédiat du test et alerte dans le rapport |
-| **Inventaire avant/après** | à chaque test et chaque campagne : périphériques PCI, liens (largeur/vitesse), erreurs AER/ECC, réseau, journal BMC (SEL) ; toute dérive entre dans le verdict |
-| **Traçabilité** | client, commande, n° de série (détecté via DMI), rangement `~/BenchmarkResults/<client>/<série>/…` |
-| **Exports** | HTML (graphiques Chart.js), PDF (ReportLab), JSON, CSV ; synthèse de lot (`--fleet`) |
+- **Un seul binaire statique (`benchsuite-go`) :** zéro `venv`, zéro `python3-gi`, zéro `cairo` — copiez simplement le binaire sur un serveur Ubuntu fraîchement installé.
+- **Interface Web locale + headless SSH (`go:embed`) :** accessible dans un navigateur local (`http://127.0.0.1:8787`) ou à distance via un simple tunnel SSH (`ssh -L 8787:127.0.0.1:8787 user@serveur`), avec télémétrie en direct via Server-Sent Events (SSE).
+- **Moteur graphique uPlot v1.6.32 embarqué (MIT) :** affiche **100 000+ points sans lag**, zoom glisser-déposer fluide, cartes Min/Moy/Max recalculées sur le zoom, **renommage interactif des courbes** sauvegardé dans le HTML (`metrics.series_labels`), export PNG/presse-papiers, comparaison multi-rapports et thème Clair/Sombre/Auto.
+- **Concurrence native Go orientée chauffe / stabilité / erreurs :**
+  - Collecte parallèle des capteurs (`hwmon` CPU0/CPU1 multi-socket, RAPL, DIMM RAM, `nvidia-smi`/AMD/Intel GPU, disques `hwmon` strictement rattachés au bloc sans jamais confondre un HDD et un NVMe, NIC PCI `hwmon` + compteurs d'erreurs matérielles).
+  - Surveillance noyau temps réel (`journalctl -k -f` / `dmesg --follow` + ECC `nvidia-smi`) coupant instantanément le groupe de processus sur Xid critique, MCE, AER, ECC UE, OOM ou surchauffe, **tout en conservant 100 % des courbes et scores partiels**.
+  - Protection disque système **fail-closed** (`internal/safety`) : bloque toute écriture brute `/dev/*` si le disque OS est indétectable (ZFS/overlay) ou si une partition est montée.
+  - Boucle réseau physique port-à-port (`net loopback`) en **double network namespace** (`ns_a`/`ns_b`, repli `nmcli`) avec rapatriement synchrone vers `netns 1`.
+- **100 % rétrocompatible :** lit les séquences `suites/*.json` existantes et produit des rapports `benchsuite_report_*.json` compatibles avec `windows_viewer/benchsuite_viewer.py`.
 
 ---
 
-## Installation
+## Compilation (Ubuntu / Linux)
 
-Ubuntu / Debian :
+Prérequis pour compiler : Go 1.24+ (aucune dépendance externe à télécharger — 100 % bibliothèque standard Go).
 
 ```bash
-git clone https://github.com/davideneco/test-suite-gui.git
-cd test-suite-gui
-chmod +x install.sh benchsuite.sh check_environment.py cli.py
-./install.sh            # n'installe QUE ce qui manque (ne touche pas à l'existant) ; --dry-run pour simuler
-./check_environment.py  # vérifie ce qui est présent / manquant
-./benchsuite.sh         # interface graphique
+chmod +x build_go.sh
+./build_go.sh
 ```
-
-**Téléchargement avec la version dans le nom du fichier :** le bouton « Download ZIP » d'une branche donne toujours le même nom (`test-suite-gui-<branche>.zip`). Chaque version publiée porte aussi un tag `v<version>` ; son archive s'appelle `test-suite-gui-<version>.zip` :
-
-```
-https://github.com/davideneco/test-suite-gui/archive/refs/tags/v1.1.82.zip     # remplacer par la version voulue
-```
-
-(ou page *Tags* du dépôt → « zip »). Les mainteneurs créent le tag avec `./tag_release.sh` après le push de la version.
-
-Outils optionnels non disponibles en paquet (installation guidée dans l'interface et dans `documentation/GUIDE_UTILISATION.md`) : gpu-burn, gpu-fryer, nvbandwidth, clpeak, vkpeak, DCGM (`datacenter-gpu-manager-4-cudaNN`, **pas le snap**).
-
-`install.sh` est relançable sans risque : il ne réinstalle, ne met à jour ni n'écrase rien de ce qui fonctionne (paquets, pilote NVIDIA, snap, gpu-burn, configuration IPMI). Options : `--dry-run` (simulation), `--no-gpu`, `--no-build`. Les points à traiter à la main sont listés à la fin.
-
-Les outils absents désactivent simplement le test concerné et affichent la commande d'installation.
-
-## Mode ligne de commande
-
-```bash
-./cli.py                                            # écran interactif plein écran (comme la version graphique)
-./cli.py cpu 5m   |   ./cli.py fio perf <dossier-de-données>   |   ./cli.py gpu oclburn 10m   |   ./cli.py net serveur
-./cli.py infos   |   ./cli.py liste   |   ./cli.py dernier   # commandes courtes (détails : documentation/CLI.md)
-./cli.py --suites                                   # séquences disponibles
-./cli.py --profiles                                 # profils stress-ng / fio
-./cli.py --suite recette_gpu --client ACME --order CMD-1234
-./cli.py --resume ~/BenchmarkResults/ACME/SN123/<campagne>   # reprise après crash
-./cli.py -b gpu_fryer -p gpu_fryer.time_s=120       # un seul test
-./cli.py --fleet ~/BenchmarkResults                 # synthèse d'un lot de machines
-./cli.py --mcio-scan                                # câblage MCIO des GPU
-```
-
-Codes de sortie : `0` OK · `1` test échoué / non conforme · `2` panne matérielle · `3` usage ou préflight · `130` interrompu. Détails : [`documentation/CLI.md`](./documentation/CLI.md).
-
-## Machines déjà configurées
-
-BenchSuite **n'installe et ne désinstalle jamais rien** ; il lance seulement ce dont les tests ont besoin (modules IPMI, service DCGM, mode persistance GPU). `--read-only` / `BENCHSUITE_READ_ONLY=1` interdit même cela. `./cli.py --install-guide` affiche, sans rien installer, comment ajouter ce qui manque en tenant compte de l'existant (pilote, CUDA, DCGM, snap…). Détails : [`documentation/CLI.md`](./documentation/CLI.md).
-
-## Fichiers utilisateur
-
-| Fichier | Rôle |
-|---|---|
-| `~/BenchmarkResults/` | rapports exportés |
-| `~/.benchsuite_history.json` | historique local |
-| `~/.benchsuite_mcio.json` | étiquettes de connecteurs MCIO (voir `--mcio-scan`) |
-| `~/.benchsuite_stress_profiles.json`, `~/.benchsuite_fio_profiles.json` | profils personnalisés |
-| `~/.benchsuite/suites/` | vos séquences de tests |
-
-## Consulter tous les rapports sur Windows
-
-Le dossier [`windows_viewer/`](./windows_viewer/README_WINDOWS.md) fournit une **visionneuse locale avec base SQLite (`benchsuite.db`)** sans dépendance externe (Python 3.10+ stdlib uniquement) : double-cliquer sur `Lancer_BenchSuite_Viewer.bat`, sélectionner le dossier de rapports, puis filtrer, ouvrir `.html`/`.pdf`/`.csv`/`dmesg_*.txt` et visualiser les `.json` complets hors ligne dans votre navigateur.
 
 ---
 
-## Limites connues
+## Utilisation
 
-- Support GPU surtout **NVIDIA** (gpu-burn, gpu-fryer, DCGM, nvbandwidth) ; clpeak et vkpeak couvrent les autres marques en calcul.
-- Linux ne connaît pas les connecteurs physiques (MCIO…) : les étiquettes du profil intégré sont « supposées » tant qu'elles ne sont pas confirmées (`--mcio-pin` / `--mcio-set`).
-- SNIA PTS : pas de détection automatique d'état stable (lecture sur la courbe).
-- SMART/NVMe : lecture dépendante du firmware ; certaines sondes peuvent être indisponibles.
-- Une partie des mesures (DCGM, nvbandwidth, LACT) n'a pu être validée que sur du matériel précis (8 × RTX PRO 6000) : signalez les écarts.
+### 1. Interface Web locale (ou en SSH sans écran)
 
-## Documentation
+```bash
+./benchsuite-go
+# ou pour exposer sur le réseau local :
+./benchsuite-go serve --listen 0.0.0.0:8787 --out ~/BenchmarkResults
+```
 
-- [Outils et dépendances (quoi installer, comment, liens)](./documentation/OUTILS_ET_DEPENDANCES.md)
-- [Guide d'utilisation & installation](./documentation/GUIDE_UTILISATION.md)
-- [Mode CLI, séquences, MCIO](./documentation/CLI.md)
-- [Catalogue des benchmarks et profils](./documentation/BENCHMARKS.md)
-- [Architecture & concurrence](./documentation/ARCHITECTURE.md)
-- [Télémétrie, capteurs & throttling](./documentation/TELEMETRIE_ET_CAPTEURS.md)
-- [Exports & rapports](./documentation/EXPORTS_ET_RAPPORTS.md)
-- Référence nvidia-smi et documentation des outils tiers : branche `docs-outils` (`outils/<outil>/`)
+Depuis votre poste de travail en SSH :
+```bash
+ssh -L 8787:127.0.0.1:8787 utilisateur@ip-du-serveur
+# puis ouvrir http://127.0.0.1:8787
+```
 
-Documentation officielle des outils tiers : branche `docs-outils` (volontairement hors de la branche logicielle pour la garder légère). Licences des composants tiers : [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+### 2. Mode CLI (automation / bench à la chaîne)
 
-## Licence
+```bash
+# Inventaire matériel & vérification des outils Ubuntu (apt)
+./benchsuite-go info
+./benchsuite-go tools
 
-Voir [`LICENSE`](./LICENSE).
+# Séquences de qualification (suites/*.json)
+./benchsuite-go suites
+./benchsuite-go run rapide_cpu_ram
+./benchsuite-go run qualification_proto_complet --disks /dev/nvme1n1,/dev/nvme2n1 --gpus 0,1
+
+# Tests unitaires
+./benchsuite-go bench cpu_stress --profile cpu_all_5m
+./benchsuite-go bench storage_fio_ssd --profile heat_rand_mixed_1h --disks /dev/nvme1n1
+./benchsuite-go bench storage_fio_hdd --profile hdd_heat_mixed_30m --disks /dev/sdb
+./benchsuite-go bench gpu_oclburn --time 300 --gpus 0,1
+./benchsuite-go net loopback ens1f2np2 ens1f3np3 --mode bidir --time 60
+
+# Regénérer un rapport HTML uPlot depuis un JSON BenchSuite existant
+./benchsuite-go render-html ~/BenchmarkResults/benchsuite_report_20261212.json
+```
+
+Codes de sortie CLI : `0` = conforme · `1` = erreur de test · `2` = panne matérielle critique détectée.
+
+---
+
+## Architecture Go
+
+```
+cmd/benchsuite-go/     Point d'entrée unique (Web UI + CLI)
+assets.go              Ressources embarquées via go:embed (uPlot, web/, suites/*.json)
+web/                   Interface Web locale temps réel (HTML / CSS / JS + uPlot)
+internal/
+  model/               Structures JSON rétrocompatibles BenchSuite & windows_viewer
+  executil/            Exécution isolée (Setpgid, KillProcessGroup, tampons bornés, liste blanche sudo)
+  safety/              Protection disque système fail-closed & partitions montées
+  faults/              Surveillance pannes noyau (journalctl/dmesg) + ECC NVIDIA
+  sysinfo/             Inventaire parallèle (DMI, CPU, RAM, GPU, SSD/HDD, NIC, outils apt)
+  sensors/             Collecte capteurs parallèle (CPU0/CPU1, RAPL, GPU, disques stricts, NIC)
+  bench/               Moteurs stress-ng, fio SSD/HDD, GPU, iperf3 / double netns, séquences
+  verdict/             Verdict automatique chauffe / stabilité / erreurs
+  export/              Exports JSON, CSV et HTML autonome uPlot v1.6.32
+  web/                 Serveur HTTP + API REST + Server-Sent Events (/api/events)
+third_party/uplot/     uPlot v1.6.32 (MIT)
+```
+
+## Tests unitaires
+
+```bash
+go test -v ./...
+```
