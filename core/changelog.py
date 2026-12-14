@@ -2,6 +2,13 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.40 — synthèse éditable sur la première page du rapport HTML :</b> "
+    "ajout d’un bloc <b>📝 Synthèse du rapport</b> sur la première page (<i>Tableau de bord</i>) des rapports HTML "
+    "(<tt>exporters/html_report.py</tt>, <tt>exporters/common.py</tt>) afin de rédiger librement une conclusion "
+    "après génération du rapport (fonctionnement conforme ou non, anomalies constatées, actions menées…). "
+    "La saisie est mémorisée automatiquement dans <tt>localStorage</tt>, synchronisée dans l’onglet <i>JSON brut</i>, "
+    "conservée à l’impression et enregistrée de façon autonome dans le fichier via <b>💾 Enregistrer HTML modifié</b> "
+    "(champ <tt>report_summary</tt>, également préservé par <tt>./cli.py --optimize-html</tt>).",
     "<b>Version 1.0.39 — renommage des courbes directement dans les rapports HTML :</b> "
     "il est désormais possible de renommer n’importe quelle courbe d’un rapport HTML déjà généré (<tt>exporters/html_report.py</tt>) "
     "via le bouton <b>✏ Renommer les courbes</b> ou l’icône <b>✎</b> sur chaque élément de légende (séries temporelles et barres scalaires). "

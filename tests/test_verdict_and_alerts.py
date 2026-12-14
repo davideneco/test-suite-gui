@@ -443,6 +443,147 @@ class TestReportParamsAndCommands(unittest.TestCase):
             proc = subprocess.run(["node", "--check", js_file], capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, msg=f"Erreur syntaxe JS :\n{proc.stderr}")
 
+    def test_report_summary_on_overview_and_reexport(self):
+        results = [_make_pcie_result("Test 1")]
+        summary_txt = "Serveur OK & conforme <RAS>\nBurn-in 4h validé."
+        html_path = export_html(results, self.tmpdir, report_meta={"report_summary": summary_txt}, system_info_data={})
+        with open(html_path, encoding="utf-8") as f:
+            doc = f.read()
+
+        m_over = re.search(r'<section id="overview"[^>]*>(.*?)</section>', doc, re.S)
+        self.assertIsNotNone(m_over)
+        overview_html = m_over.group(1)
+        self.assertIn('id="reportSummaryBox"', overview_html)
+        self.assertIn('id="reportSummaryEditor"', overview_html)
+        self.assertIn('contenteditable="true"', overview_html)
+        self.assertIn("Serveur OK &amp; conforme &lt;RAS&gt;\nBurn-in 4h validé.", overview_html)
+
+        m_payload = re.search(r'<script[^>]*id="payload"[^>]*>(.*?)</script>', doc, re.S)
+        payload = json.loads(m_payload.group(1).replace("<\\/", "</"))
+        self.assertEqual(payload.get("report_summary"), summary_txt)
+
+        # Ré-export : la synthèse est conservée
+        reexp = os.path.join(self.tmpdir, "reexp_summary.html")
+        reexport_html(html_path, reexp)
+        with open(reexp, encoding="utf-8") as f:
+            doc2 = f.read()
+        m_over2 = re.search(r'<section id="overview"[^>]*>(.*?)</section>', doc2, re.S)
+        self.assertIn("Serveur OK &amp; conforme &lt;RAS&gt;\nBurn-in 4h validé.", m_over2.group(1))
+        m_payload2 = re.search(r'<script[^>]*id="payload"[^>]*>(.*?)</script>', doc2, re.S)
+        payload2 = json.loads(m_payload2.group(1).replace("<\\/", "</"))
+        self.assertEqual(payload2.get("report_summary"), summary_txt)
+
+        # Rapport informations système seul (sans résultats) : le bloc synthèse reste présent sur la 1ère page
+        sys_only = export_html([], self.tmpdir, report_meta={}, system_info_data={})
+        with open(sys_only, encoding="utf-8") as f:
+            sys_doc = f.read()
+        self.assertIn('id="reportSummaryEditor"', sys_doc)
+
+    def test_report_summary_js_save_flow_in_node(self):
+        if not shutil.which("node"):
+            self.skipTest("node indisponible")
+        results = [_make_pcie_result("Test 1")]
+        html_path = export_html(results, self.tmpdir, report_meta={}, system_info_data={})
+        with open(html_path, encoding="utf-8") as f:
+            doc = f.read()
+
+        m_payload = re.search(r'<script[^>]*id="payload"[^>]*>(.*?)</script>', doc, re.S)
+        scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", doc, re.S)
+        app_js = [s for s in scripts if "downloadHtmlWithNotes" in s][0]
+        end_idx = app_js.index("const HAS_CHART=")
+        snippet = app_js[app_js.index("let payload={}"):end_idx]
+        payload_js_str = json.dumps(m_payload.group(1).replace("<\\/", "</"))
+
+        harness = f"""
+const assert = require('assert');
+function makeEl(id, text='') {{
+  const listeners = {{}};
+  return {{
+    id, textContent: text, innerHTML: '', value: '', style: {{}}, dataset: {{}},
+    attrs: {{}}, listeners, download: '', href: '',
+    setAttribute(k, v) {{ this.attrs[k] = v; }},
+    getAttribute(k) {{ return this.attrs[k]; }},
+    removeAttribute(k) {{ delete this.attrs[k]; }},
+    hasAttribute(k) {{ return k in this.attrs; }},
+    addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+    dispatch(ev) {{ (listeners[ev] || []).forEach(fn => fn()); }},
+    focus() {{}}, click() {{ global.__clicked.push({{ download: this.download, href: this.href }}); }},
+    remove() {{}}, querySelectorAll() {{ return []; }},
+  }};
+}}
+const ids = ['payload','jsonDump','verdictBox','verdictTitle','verdictManualNote','verdictMeta',
+  'btnForceConforme','btnCancelConforme','btnResetEdits','verdictRulesMain','verdictRulesRest',
+  'manualConformeForm','manualConformeReason','diagnosticBox','diagTitle','diagAlertsList',
+  'btnDismissAllDiag','btnResetDiagOnly','reportSummaryEditor','reportSummaryStatus','downloadEditedHtml'];
+const els = Object.fromEntries(ids.map(i => [i, makeEl(i)]));
+els.payload.textContent = {payload_js_str};
+const clonedEls = {{
+  '#payload': makeEl('c_payload'),
+  '#reportSummaryEditor': makeEl('c_sum'),
+  '#reportSummaryStatus': makeEl('c_st', 'stale'),
+  '#manualConformeForm': makeEl('c_mf'),
+  '#seriesRenamePanel': makeEl('c_srp'),
+}};
+const store = {{}};
+global.__clicked = [];
+global.__blobs = [];
+global.Blob = class {{ constructor(parts) {{ this.parts = parts; global.__blobs.push(parts.join('')); }} }};
+global.URL = {{ createObjectURL() {{ return 'blob:fake'; }}, revokeObjectURL() {{}} }};
+global.localStorage = {{
+  getItem: k => (k in store ? store[k] : null),
+  setItem: (k, v) => {{ store[k] = String(v); }},
+  removeItem: k => {{ delete store[k]; }},
+}};
+global.window = {{ __theme: 'dark' }};
+global.document = {{
+  getElementById: id => els[id] || null,
+  querySelectorAll: () => [],
+  createElement: tag => makeEl(tag),
+  body: {{ insertAdjacentHTML() {{}}, appendChild() {{}} }},
+  documentElement: {{
+    cloneNode() {{
+      return {{
+        outerHTML: '<html>cloned</html>',
+        querySelector: sel => clonedEls[sel] || null,
+        querySelectorAll: () => [],
+      }};
+    }},
+  }},
+}};
+function escapeHtml(s) {{ return String(s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+function themeIsLight() {{ return false; }}
+function fixInline() {{}}
+
+{snippet}
+
+bindNoteEditors();
+assert.strictEqual(payload.report_summary, '');
+
+// Saisie après génération du rapport
+els.reportSummaryEditor.textContent = 'Test OK — serveur prêt pour expédition.';
+els.reportSummaryEditor.dispatch('input');
+assert.strictEqual(payload.report_summary, 'Test OK — serveur prêt pour expédition.');
+assert(els.reportSummaryStatus.textContent.includes('Modifiée'));
+assert.strictEqual(store[SUMMARY_STORAGE_KEY], 'Test OK — serveur prêt pour expédition.');
+assert(JSON.parse(els.jsonDump.textContent).report_summary.includes('serveur prêt'));
+
+// Clic sur « Enregistrer HTML modifié »
+downloadHtmlWithNotes();
+const savedPayload = JSON.parse(clonedEls['#payload'].textContent.replace(/<\\\\\\//g, '</'));
+assert.strictEqual(savedPayload.report_summary, 'Test OK — serveur prêt pour expédition.');
+assert(typeof savedPayload.summary_edit_ts === 'number' && savedPayload.summary_edit_ts > 0);
+assert.strictEqual(clonedEls['#reportSummaryEditor'].textContent, 'Test OK — serveur prêt pour expédition.');
+assert.strictEqual(clonedEls['#reportSummaryStatus'].textContent, '');
+assert.strictEqual(global.__clicked[0].download, 'benchsuite_report_modifie.html');
+console.log('NODE_SUMMARY_OK');
+"""
+        runner = os.path.join(self.tmpdir, "test_summary.js")
+        with open(runner, "w", encoding="utf-8") as rf:
+            rf.write(harness)
+        proc = subprocess.run(["node", runner], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=f"Échec JS synthèse :\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("NODE_SUMMARY_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
