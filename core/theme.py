@@ -20,7 +20,7 @@ LABELS = {"dark": "🌙 Sombre", "light": "☀ Clair", "auto": "🖥 Auto"}
 HTML_LIGHT_EXTRA = ".tab.active,.tab.active:hover,.filter-btn.active{color:#fff}"
 
 LIGHT_EXTRA = """
-.btn-run, .btn-run label, .btn-primary-big, .btn-primary-big label { color: #ffffff; }
+.btn-run, .btn-run label, .btn-primary-big, .btn-primary-big label, .sensor-filter-btn.active, .sensor-filter-btn.active label { color: #ffffff; }
 button:active, .sidebar-item:active { color: #000000; }
 .log-view, .log-view text { color: #1b6e20; }
 """

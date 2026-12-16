@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.40"
+VERSION    = "1.0.41"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -2397,6 +2397,12 @@ class BenchWindow(Adw.ApplicationWindow):
                 seq._runner.request_stop()
         except Exception:
             pass
+        ls = getattr(self, "_live_sensors_page", None)
+        try:
+            if ls is not None:
+                ls.deactivate()
+        except Exception:
+            pass
         deadline = time.time() + 8
         for w in workers:
             try:
@@ -2525,12 +2531,14 @@ class BenchWindow(Adw.ApplicationWindow):
         from ui.cpu_page import CpuPage
         from ui.ssd_page import SsdPage
         from ui.dmesg_page import DmesgPage
+        from ui.live_sensors_page import LiveSensorsPage
         self._nvidia_page   = NvidiaPage(self)
         self._intel_page    = IntelPage(self)
         self._iperf_page    = IperfServerPage(self)
         self._cpu_page      = CpuPage(self)
         self._ssd_page      = SsdPage(self)
         self._dmesg_page    = DmesgPage(self)
+        self._live_sensors_page = LiveSensorsPage(self)
         self._results_page  = ResultsPage(self)
         self._history_page  = HistoryPage(self)
         self._sysinfo_page  = SystemInfoPage(self)
@@ -2542,6 +2550,7 @@ class BenchWindow(Adw.ApplicationWindow):
         self.stack.add_named(self._intel_page,    "intel_config")
         self.stack.add_named(self._iperf_page,    "iperf_server")
         self.stack.add_named(self._ssd_page,      "ssd_check")
+        self.stack.add_named(self._live_sensors_page, "live_sensors")
         self.stack.add_named(self._dmesg_page,    "dmesg_live")
         self.stack.add_named(self._sysinfo_page,  "system_info")
         self.stack.add_named(self._results_page,  "resultats")
@@ -2879,7 +2888,7 @@ class BenchWindow(Adw.ApplicationWindow):
                     sub_items.append((b, f"{label} configuration réglage".lower()))
 
         for title, color, icon, entries in (
-            ("Diagnostic", "#cba6f7", "🔧", [("Journaux noyau (dmesg)", "dmesg_live", "📜"), ("Infos système", "system_info", "🖥")]),
+            ("Diagnostic", "#cba6f7", "🔧", [("Capteurs temps réel", "live_sensors", "🌡"), ("Journaux noyau (dmesg)", "dmesg_live", "📜"), ("Infos système", "system_info", "🖥")]),
             ("Rapports", "#89dceb", "📊", [("Résultats de la session", "resultats", "📈"), ("Historique des exports", "historique", "🕘")]),
         ):
             body, items, count = add_group(title, color, icon)
@@ -2935,6 +2944,12 @@ class BenchWindow(Adw.ApplicationWindow):
         for pid, b in self._nav_btns.items():
             b.remove_css_class("active")
         self._nav_btns[page_id].add_css_class("active")
+        ls = getattr(self, "_live_sensors_page", None)
+        if ls is not None:
+            if page_id == "live_sensors":
+                ls.activate()
+            else:
+                ls.deactivate()
         if page_id == "historique":
             self._history_page.reload()
 
@@ -3075,7 +3090,13 @@ class BenchApp(Adw.Application):
         _ensure_desktop_icon()
         Gtk.Window.set_default_icon_name(APP_ID)
         css = Gtk.CssProvider()
-        css.load_from_data(CSS.encode("utf-8"))
+        dark_extra = ""
+        try:
+            from ui.live_sensors_page import CSS_EXTRA as _LS_CSS
+            dark_extra = "\n" + _LS_CSS
+        except Exception:
+            pass
+        css.load_from_data((CSS + dark_extra).encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), css,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -3110,13 +3131,15 @@ class BenchApp(Adw.Application):
                 self._light_provider = None
             if light:
                 prov = Gtk.CssProvider()
-                extra = ""
-                try:      # feuilles de style propres à certaines pages : même inversion
-                    from ui.system_info_page import CSS_EXTRA
-                    extra = CSS_EXTRA
-                except Exception:
-                    pass
-                prov.load_from_data(theme.light_css(CSS + "\n" + extra).encode("utf-8"))
+                extra_parts = []
+                for mod_name in ("ui.system_info_page", "ui.live_sensors_page"):
+                    try:      # feuilles de style propres à certaines pages : même inversion
+                        mod = __import__(mod_name, fromlist=["CSS_EXTRA"])
+                        if getattr(mod, "CSS_EXTRA", ""):
+                            extra_parts.append(mod.CSS_EXTRA)
+                    except Exception:
+                        pass
+                prov.load_from_data(theme.light_css(CSS + "\n" + "\n".join(extra_parts)).encode("utf-8"))
                 Gtk.StyleContext.add_provider_for_display(display, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
                 self._light_provider = prov
         except Exception:

@@ -2,6 +2,11 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.41 — onglet « Capteurs temps réel » actif uniquement à la demande :</b> "
+    "ajout de l’onglet <b>🌡 Capteurs temps réel</b> dans le groupe <i>Diagnostic</i> (<tt>core/live_sensors.py</tt>, <tt>ui/live_sensors_page.py</tt>, <tt>main.py</tt>). "
+    "La collecte démarre <b>uniquement</b> lorsque vous cliquez sur cet onglet et s’arrête immédiatement dès que vous passez sur une autre page ou fermez la fenêtre (zéro sonde en arrière-plan). "
+    "Affiche des cartes instantanées compactes avec <b>Min / Max</b> (CPU0/CPU1, GPU multi-marques avec alerte throttling, disques SSD/HDD strictement liés au bloc, RAM/DIMM, ventilateurs et tensions carte mère), "
+    "une <b>courbe temps réel Cairo</b> sélectionnable (°C / W / RPM / % / V), une case optionnelle <b>IPMI / BMC / Redfish</b> à cadence douce (≥ 5 s), un sélecteur de cadence (1 s / 2 s / 5 s) et l’export instantané JSON + CSV.",
     "<b>Version 1.0.40 — synthèse éditable sur la première page du rapport HTML :</b> "
     "ajout d’un bloc <b>📝 Synthèse du rapport</b> sur la première page (<i>Tableau de bord</i>) des rapports HTML "
     "(<tt>exporters/html_report.py</tt>, <tt>exporters/common.py</tt>) afin de rédiger librement une conclusion "
