@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.41"
+VERSION    = "1.0.42"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -2888,16 +2888,22 @@ class BenchWindow(Adw.ApplicationWindow):
                     sub_items.append((b, f"{label} configuration réglage".lower()))
 
         for title, color, icon, entries in (
-            ("Diagnostic", "#cba6f7", "🔧", [("Capteurs temps réel", "live_sensors", "🌡"), ("Journaux noyau (dmesg)", "dmesg_live", "📜"), ("Infos système", "system_info", "🖥")]),
-            ("Rapports", "#89dceb", "📊", [("Résultats de la session", "resultats", "📈"), ("Historique des exports", "historique", "🕘")]),
+            ("Diagnostic", "#cba6f7", "🔧", [
+                ("Capteurs temps réel", "live_sensors", "🌡", ""),
+                ("Journaux noyau (dmesg)", "dmesg_live", "📜", ""),
+                ("Infos système", "system_info", "🖥", ""),
+                ("Outils & dépendances", "installation", "🧰", "installation prérequis"),
+            ]),
+            ("Rapports", "#89dceb", "📊", [
+                ("Résultats de la session", "resultats", "📈", ""),
+                ("Historique des exports", "historique", "🕘", ""),
+            ]),
         ):
             body, items, count = add_group(title, color, icon)
-            for label, pid, ic in entries:
+            for label, pid, ic, kw in entries:
                 b = self._make_nav_btn(label, pid, ic)
-                body.append(b); items.append((b, label.lower()))
-        b = self._make_nav_btn("Outils & dépendances", "installation", "🧰")
-        inner.append(b)
-        self._nav_loose.append((b, "outils dépendances installation prérequis"))
+                search_txt = f"{label.lower()} {kw}".strip()
+                body.append(b); items.append((b, search_txt))
 
         scroll.set_child(inner); sidebar.append(scroll)
         return sidebar

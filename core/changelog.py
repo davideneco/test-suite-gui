@@ -2,6 +2,12 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.42 — correction du menu latéral (« Outils &amp; dépendances » dans « Diagnostic ») :</b> "
+    "l’entrée <b>🧰 Outils &amp; dépendances</b> a été intégrée dans le groupe repliable <i>Diagnostic</i> "
+    "(<tt>main.py</tt>, <tt>documentation/GUIDE_UTILISATION.md</tt>) juste après <i>Infos système</i>. "
+    "Auparavant placée sans en-tête ni séparateur sous <i>Rapports</i>, elle donnait l’impression d’y appartenir "
+    "et restait affichée en dessous lorsque le groupe <i>Rapports</i> était replié ; désormais le repli de "
+    "<i>Rapports</i> masque proprement toutes ses entrées sans laisser d’onglet isolé en bas du menu.",
     "<b>Version 1.0.41 — onglet « Capteurs temps réel » actif uniquement à la demande :</b> "
     "ajout de l’onglet <b>🌡 Capteurs temps réel</b> dans le groupe <i>Diagnostic</i> (<tt>core/live_sensors.py</tt>, <tt>ui/live_sensors_page.py</tt>, <tt>main.py</tt>). "
     "La collecte démarre <b>uniquement</b> lorsque vous cliquez sur cet onglet et s’arrête immédiatement dès que vous passez sur une autre page ou fermez la fenêtre (zéro sonde en arrière-plan). "

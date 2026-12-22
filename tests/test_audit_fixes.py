@@ -362,6 +362,164 @@ class TestExportsCliAndViewerFixes(unittest.TestCase):
             self.assertEqual(r2.status, "stopped")
             self.assertIn("arrêté avant la fin", r2.notes)
 
+    def test_sidebar_outils_grouped_and_nothing_dangling_under_rapports(self):
+        """Outils & dépendances doit être dans Diagnostic (pas flottant sous Rapports)."""
+        import ast
+        src = Path(ROOT, "main.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="main.py")
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BenchWindow")
+        fn_build = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_build_sidebar")
+        fn_search = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_on_nav_search")
+
+        class _W:
+            def __init__(self, **kw):
+                self.kw = kw
+                self.children = []
+                self.child = None
+                self.text = ""
+                self.markup = ""
+                self.visible = True
+                self.reveal = True
+                self.handlers = {}
+                self.css = []
+
+            def add_css_class(self, c):
+                self.css.append(c)
+
+            def set_size_request(self, *a):
+                pass
+
+            def set_hexpand(self, *a):
+                pass
+
+            def set_vexpand(self, *a):
+                pass
+
+            def set_policy(self, *a):
+                pass
+
+            def set_margin_bottom(self, *a):
+                pass
+
+            def set_halign(self, *a):
+                pass
+
+            def set_transition_duration(self, *a):
+                pass
+
+            def set_reveal_child(self, v):
+                self.reveal = bool(v)
+
+            def get_reveal_child(self):
+                return self.reveal
+
+            def set_child(self, c):
+                self.child = c
+
+            def append(self, c):
+                self.children.append(c)
+
+            def set_markup(self, m):
+                self.markup = m
+
+            def set_text(self, t):
+                self.text = t
+
+            def get_text(self):
+                return self.text
+
+            def set_visible(self, v):
+                self.visible = bool(v)
+
+            def set_tooltip_text(self, t):
+                self.tooltip = t
+
+            def connect(self, sig, cb, *args):
+                self.handlers[sig] = (cb, args)
+
+        class _FakeGtk:
+            Orientation = type("O", (), {"VERTICAL": 1, "HORIZONTAL": 2})
+            PolicyType = type("P", (), {"NEVER": 1, "AUTOMATIC": 2})
+            Align = type("A", (), {"START": 1, "FILL": 2})
+            Box = _W
+            SearchEntry = _W
+            ScrolledWindow = _W
+            Button = _W
+            Label = _W
+            Revealer = _W
+            Separator = _W
+
+        class _FakeGLib:
+            @staticmethod
+            def markup_escape_text(t):
+                return str(t)
+
+        class _FakeTheme:
+            def __init__(self):
+                self.settings = {"nav_collapsed": []}
+
+            def get_setting(self, k, default=None):
+                return self.settings.get(k, default)
+
+            def set_setting(self, k, v):
+                self.settings[k] = v
+
+        class _FakeWin:
+            _NAV_ICONS = {"CPU + RAM": "🧠"}
+            _NAV_SUB = {}
+
+            def __init__(self):
+                self._nav_btns = {}
+
+            def _make_nav_btn(self, label, page_id, icon="▫", missing=False):
+                b = _W(label=label, page_id=page_id, icon=icon)
+                self._nav_btns[page_id] = b
+                return b
+
+        ns = {
+            "Gtk": _FakeGtk,
+            "GLib": _FakeGLib,
+            "theme": _FakeTheme(),
+            "CATALOG": [],
+            "CAT_ORDER": ["CPU + RAM", "Stockage", "GPU", "Réseau"],
+            "_NAV_SUB": {},
+            "_nav_short_name": lambda n, c: n,
+            "tool_exists": lambda t: True,
+            "_set_search_placeholder": lambda *a: None,
+        }
+        mod = ast.Module(body=[fn_build, fn_search], type_ignores=[])
+        exec(compile(mod, "main.py", "exec"), ns)
+        _FakeWin._on_nav_search = ns["_on_nav_search"]
+        win = _FakeWin()
+        sidebar = ns["_build_sidebar"](win)
+        scroll = sidebar.children[1]
+        inner = scroll.child
+
+        # Le bouton "Outils & dépendances" ("installation") ne doit plus être directement dans inner (flottant sous Rapports)
+        self.assertNotIn(win._nav_btns["installation"], inner.children)
+
+        # Il doit appartenir au groupe Diagnostic et se cacher si Diagnostic est replié
+        diag_grp = next((g for g in win._nav_groups if "DIAGNOSTIC" in g[0].child.children[0].markup), None)
+        rap_grp = next((g for g in win._nav_groups if "RAPPORTS" in g[0].child.children[0].markup), None)
+        self.assertIsNotNone(diag_grp)
+        self.assertIsNotNone(rap_grp)
+        self.assertIn(win._nav_btns["installation"], diag_grp[1].child.children)
+
+        # Rapports doit être le dernier élément de inner : aucun bouton après son Revealer
+        self.assertIs(inner.children[-1], rap_grp[1])
+
+        # Replier Rapports masque ses entrées et laisse le bas du menu vide sous RAPPORTS
+        rap_hdr, rap_rev, _ = rap_grp
+        self.assertTrue(rap_rev.get_reveal_child())
+        rap_hdr.handlers["clicked"][0](rap_hdr)
+        self.assertFalse(rap_rev.get_reveal_child())
+
+        # La recherche Ctrl+F retrouve toujours "outils" dans Diagnostic
+        win._nav_search.set_text("outils")
+        ns["_on_nav_search"](win, win._nav_search)
+        self.assertTrue(win._nav_btns["installation"].visible)
+        self.assertTrue(diag_grp[1].get_reveal_child())
+
 
 if __name__ == "__main__":
     unittest.main()
