@@ -2,6 +2,14 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.43 — comparateur libre de courbes multi-fichiers dans le viewer :</b> "
+    "ajout de l’onglet <b>📈 Comparateur</b> dans le viewer local (<tt>windows_viewer/benchsuite_viewer.py</tt>) "
+    "pour superposer librement des courbes provenant de plusieurs rapports différents (indexés dans <tt>benchsuite.db</tt>, "
+    "importés depuis des fichiers <tt>.json</tt> / <tt>.html</tt> externes par sélection ou glisser-déposer, ou issus de deux tests distincts d’un même rapport). "
+    "Propose l’extraction unifiée des séries (<tt>sequence_series</tt>, multi-GPU, CPU0/CPU1, disques, réseau, <tt>series_labels</tt>), "
+    "la personnalisation par courbe (libellé, couleur, style de trait, <b>double axe Y1/Y2</b> pour unités différentes), "
+    "l’alignement en <b>temps réel (s)</b> ou <b>durée normalisée (0–100 %)</b>, le zoom X avec recalcul dynamique <b>Min / Moy / Max</b> "
+    "et alertes matérielles (throttling, pannes, verdict), ainsi que les exports <b>PNG</b> (copie / téléchargement) et <b>CSV</b> (courbes &amp; synthèse).",
     "<b>Version 1.0.42 — correction du menu latéral (« Outils &amp; dépendances » dans « Diagnostic ») :</b> "
     "l’entrée <b>🧰 Outils &amp; dépendances</b> a été intégrée dans le groupe repliable <i>Diagnostic</i> "
     "(<tt>main.py</tt>, <tt>documentation/GUIDE_UTILISATION.md</tt>) juste après <i>Infos système</i>. "

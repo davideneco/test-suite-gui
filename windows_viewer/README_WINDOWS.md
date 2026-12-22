@@ -47,4 +47,5 @@ Options utiles :
   - `.csv` : aperçu tabulaire avec détection automatique d'encodage (`UTF-8` / `Windows-1252`) et de séparateur (`;`, `,`, tabulation) ;
   - `dmesg_*.txt` : visionneuse de journal avec surlignage rouge des erreurs noyau (`Xid`, `MCE`, `AER`, `ECC`, `NVMe`, `I/O error`, `OOM`…) ;
   - `.json` complets : lecture du verdict, synthèse thermique GPU, commandes exactes des tests, courbes complètes (si `third_party/chartjs/` est présent) et JSON formaté ;
+  - **📈 Comparateur libre de courbes multi-fichiers :** piochez des courbes précises dans plusieurs rapports différents (indexés dans le dossier ou importés depuis des `.json`/`.html` externes, ou même deux tests distincts d'un même rapport), renommez/colorez chaque courbe, basculez entre axe temps réel (`s`) et durée normalisée (`0–100 %`), utilisez un **double axe Y** (gauche/droite) pour superposer des unités différentes (ex. `°C` + `W`), zoomez/filtrez et exportez le comparatif en **PNG** ou **CSV** (`;`, UTF-8 BOM) avec tableau Min / Moy / Max et alertes matérielles ;
   - **Export CSV parc (`;`, UTF-8 BOM)** prêt pour Excel, et **Export Catalogue HTML autonome**.

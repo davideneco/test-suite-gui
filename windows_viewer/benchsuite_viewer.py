@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VIEWER_VERSION = "1.0.42"
+VIEWER_VERSION = "1.0.43"
 DB_SCHEMA_VERSION = 1
 IGNORED_FILES = {"benchsuite.db", "benchsuite.db-wal", "benchsuite.db-shm", "benchsuite.db-journal"}
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
@@ -1248,6 +1248,51 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
   margin-bottom: 10px; padding: 8px 11px; border-radius: 8px;
   background: rgba(249, 115, 22, 0.10); border: 1px solid rgba(249, 115, 22, 0.35); font-size: 12px;
 }}
+.cmp-dropzone {{
+  display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px;
+  border: 1px dashed var(--border); border-radius: 7px; background: var(--card2);
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text);
+}}
+.cmp-dropzone.dragover, .cmp-dropzone:hover {{ border-color: var(--accent); background: rgba(249, 115, 22, 0.10); }}
+.cmp-sources-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; margin-bottom: 14px; }}
+.cmp-source-card {{
+  background: var(--card2); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  border-radius: 9px; padding: 11px 12px; display: flex; flex-direction: column; gap: 8px;
+}}
+.cmp-source-head {{ display: flex; align-items: center; gap: 8px; justify-content: space-between; }}
+.cmp-source-head input[type="text"] {{ min-width: 0; max-width: none; width: 100%; padding: 5px 8px; font-weight: 700; }}
+.cmp-curve-list {{
+  max-height: 195px; overflow-y: auto; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--card); padding: 6px; display: flex; flex-direction: column; gap: 4px;
+}}
+.cmp-curve-opt {{
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 6px; border-radius: 5px; cursor: pointer; font-size: 12px;
+}}
+.cmp-curve-opt:hover {{ background: rgba(249, 115, 22, 0.09); }}
+.cmp-curve-opt label {{ display: flex; align-items: center; gap: 6px; cursor: pointer; flex: 1; min-width: 0; }}
+.cmp-curve-opt span.cmp-cname {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.cmp-active-list {{ display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }}
+.cmp-active-row {{
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 9px;
+  background: var(--card2); border: 1px solid var(--border); border-radius: 7px;
+}}
+.cmp-active-row input[type="text"] {{ min-width: 180px; max-width: none; flex: 1; padding: 4px 8px; }}
+.cmp-active-row input[type="color"] {{ width: 28px; height: 26px; padding: 1px; border: 1px solid var(--border); border-radius: 5px; background: var(--card); cursor: pointer; }}
+.cmp-legend {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; align-items: center; }}
+.cmp-legend-item {{
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 6px;
+  background: var(--card2); border: 1px solid var(--border); cursor: pointer; font-size: 12px; user-select: none;
+}}
+.cmp-legend-item.muted {{ opacity: 0.42; text-decoration: line-through; }}
+.cmp-legend-line {{ width: 18px; height: 0; border-top: 3px solid var(--accent); display: inline-block; }}
+.cmp-chart-box {{ height: 430px; position: relative; }}
+.cmp-toast {{
+  position: fixed; right: 20px; bottom: 20px; z-index: 50;
+  background: var(--card); color: var(--text); border: 1px solid var(--accent);
+  border-radius: 9px; padding: 10px 14px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  display: flex; align-items: center; gap: 10px; font-size: 12px;
+}}
 </style>
 {chart_scripts}
 </head>
@@ -1276,6 +1321,7 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
   <div class="tabs" id="tabBar">
     <button class="tab active" data-tab="reports" onclick="switchTab('reports')">📋 Rapports</button>
     <button class="tab" data-tab="files" onclick="switchTab('files')">📁 Tous les fichiers du dossier</button>
+    <button class="tab" id="tabCompareBtn" data-tab="compare" onclick="switchTab('compare')">📈 Comparateur <span id="compareCountBadge" class="pill p-info" style="font-size:10px;padding:1px 6px">0</span></button>
     <span id="reportTabsContainer" style="display:inline-flex;gap:8px;flex-wrap:wrap"></span>
     <button class="tab hidden" id="tabPreviewBtn" data-tab="preview" onclick="switchTab('preview')">👁️ Aperçu fichier</button>
   </div>
@@ -1384,7 +1430,9 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
 
   <section id="view-report" class="hidden"></section>
   <section id="view-preview" class="hidden"></section>
+  <section id="view-compare" class="hidden"></section>
 </main>
+<div id="cmpToast" class="cmp-toast hidden"></div>
 
 <script>
 let STATE = {{ machines: [], reports: [], files: [], folders: [], stats: {{}}, meta: {{}} }};
@@ -1396,9 +1444,16 @@ let COLLAPSED_GROUPS = new Set();
 let REPORT_SORT = {{ col: "date", dir: "desc" }};
 let FILE_SORT = {{ col: "mtime", dir: "desc" }};
 let CURRENT_CHART = null;
+let COMPARE_CHART = null;
+let COMPARE_SOURCES = []; // [{{ uid, reportId, label, customName, sourceInfo, tests, selectedTestKey, metricFilter }}]
+let COMPARE_CURVES = [];  // [{{ cid, sourceUid, testKey, curveKey, label, color, dash, axis, hidden }}]
+let COMPARE_OPT = {{ xMode: "seconds", yZero: false, smooth: false, xMin: null, xMax: null }};
+let COMPARE_UID_SEQ = 1;
 let SEARCH_TIMER = null;
 
 const VERDICT_RANK = {{ NON_CONFORME: 4, A_VERIFIER: 3, CONFORME: 2, NON_EVALUE: 1, INFO_SEULE: 0 }};
+const CMP_PALETTE = ["#f97316", "#38bdf8", "#a6e3a1", "#f38ba8", "#f9e2af", "#c084fc", "#2dd4bf", "#fb7185", "#60a5fa", "#34d399", "#fbbf24", "#e879f9"];
+const CMP_DASHES = {{ solid: [], dashed: [7, 4], dotted: [2, 3], dashdot: [10, 4, 2, 4] }};
 
 function esc(s) {{
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
@@ -1433,6 +1488,7 @@ function toggleTheme() {{
   const isLight = document.body.classList.toggle("light");
   localStorage.setItem("bs_viewer_theme", isLight ? "light" : "dark");
   document.getElementById("btnTheme").textContent = isLight ? "🌙 Sombre" : "☀ Clair";
+  if (ACTIVE_TAB === "compare" && COMPARE_CHART) drawCompareChart();
 }}
 if (localStorage.getItem("bs_viewer_theme") === "light") toggleTheme();
 
@@ -1450,15 +1506,16 @@ function renderReportTabsBar() {{
 function switchTab(name) {{
   ACTIVE_TAB = name;
   if (name !== "report") ACTIVE_REPORT_ID = null;
-  for (const id of ["reports", "files", "report", "preview"]) {{
+  for (const id of ["reports", "files", "report", "preview", "compare"]) {{
     document.getElementById("view-" + id).classList.toggle("hidden", id !== name);
   }}
   document.querySelectorAll("#tabBar > .tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   renderReportTabsBar();
-  const hideExplorer = (name === "report" || name === "preview");
+  const hideExplorer = (name === "report" || name === "preview" || name === "compare");
   document.getElementById("filterBar").classList.toggle("hidden", hideExplorer);
   const lay = document.getElementById("explorerLayout");
   if (lay) lay.classList.toggle("hidden", hideExplorer);
+  if (name === "compare") renderCompareView();
 }}
 
 function debouncedLoad() {{
@@ -1617,6 +1674,7 @@ async function loadOverview() {{
   renderFolderSidebar();
   renderReports();
   renderFiles();
+  if (ACTIVE_TAB === "compare") renderCompareView();
 }}
 
 function getSortedReports() {{
@@ -1675,6 +1733,7 @@ function _renderReportRow(r) {{
   const dirTxt = r.dir_rel_path || ".";
   const subModel = r.model || r.cpu_model || "";
   const fc = Number(r.file_count || 0);
+  const inCmp = COMPARE_SOURCES.some(s => Number(s.reportId) === Number(r.id));
   const countsTxt = `${{r.ok_count}}/${{r.bench_count}} tests OK`
     + (r.failed_count ? ` · <span class="p-err">${{r.failed_count}} échec</span>` : "")
     + `<br><small style="color:var(--muted)"><b>${{fc}} fichier(s)</b></small>`;
@@ -1688,7 +1747,10 @@ function _renderReportRow(r) {{
     <td>${{verdictBadge(r.verdict_status, r.verdict_label)}}</td>
     <td>${{hwTags.join(" · ") || '<span style="color:var(--muted)">RAS</span>'}}</td>
     <td>${{countsTxt}}</td>
-    <td><button class="btn-accent" onclick="event.stopPropagation(); openReportTab(${{r.id}})">Ouvrir (${{fc}})</button></td>
+    <td><div class="links">
+      <button class="btn-accent" onclick="event.stopPropagation(); openReportTab(${{r.id}})">Ouvrir (${{fc}})</button>
+      <button title="Ajouter ce rapport au comparateur de courbes" onclick="event.stopPropagation(); addReportToCompare(${{r.id}})">${{inCmp ? "✓ Comp." : "📈 +Comp."}}</button>
+    </div></td>
   </tr>`;
 }}
 
@@ -1990,6 +2052,7 @@ function renderActiveReportView(slotIdx) {{
           </div>
         </div>
         <div class="links">
+          <button title="Ajouter ce rapport au comparateur de courbes" onclick="addReportToCompare(${{r.id}}, true)">📈 Comparer</button>
           ${{r.html_rel_path ? `<a class="btn btn-accent" target="_blank" href="/api/file?path=${{encodeURIComponent(r.html_rel_path)}}">↗ HTML</a>` : ""}}
           ${{r.pdf_rel_path ? `<a class="btn" target="_blank" href="/api/file?path=${{encodeURIComponent(r.pdf_rel_path)}}">↗ PDF</a>` : ""}}
           <button onclick="closeReportTab(${{slotIdx}})">✕ Fermer l'onglet</button>
@@ -2062,25 +2125,213 @@ function renderFiles() {{
   }}).join("");
 }}
 
+const CMP_GROUPS = {{
+  all: {{ label: "Toutes", unit: "" }},
+  temp: {{ label: "Température", unit: "°C" }},
+  power: {{ label: "Puissance", unit: "W" }},
+  freq: {{ label: "Fréquence", unit: "MHz" }},
+  load: {{ label: "Charge", unit: "%" }},
+  throughput: {{ label: "Débit / IOPS", unit: "MiB/s" }},
+  latency: {{ label: "Latence", unit: "ms" }},
+  network: {{ label: "Réseau", unit: "Mbps" }},
+  ram: {{ label: "RAM / VRAM", unit: "Go" }},
+  fan: {{ label: "Ventilateurs", unit: "RPM" }},
+  voltage: {{ label: "Tension", unit: "V" }},
+  errors: {{ label: "Erreurs", unit: "err." }},
+  other: {{ label: "Autres", unit: "" }},
+}};
+
+function classifyViewerSeries(key, unitHint) {{
+  const k = String(key || "").toLowerCase();
+  const u = String(unitHint || "").trim();
+  if (/delta_hotspot|(^|_)temp($|_|\\d|erature)|temperature|hotspot/.test(k) || u === "°C") return {{ group: "temp", unit: u || "°C" }};
+  if (/(^|_)power($|_|\\d)|watt|puissance|pin|pout/.test(k) || u === "W") return {{ group: "power", unit: u || "W" }};
+  if (/freq|clock|mhz/.test(k) || u === "MHz") return {{ group: "freq", unit: u || "MHz" }};
+  if (/cpu_pct|util($|_)|eu_active|eu_stall|charge/.test(k) || u === "%") return {{ group: "load", unit: u || "%" }};
+  if (/fan\\d*_rpm/.test(k) || u === "RPM") return {{ group: "fan", unit: u || "RPM" }};
+  if (/voltage/.test(k) || u === "V") return {{ group: "voltage", unit: u || "V" }};
+  if (/net_mbps|iperf|bitrate|mbps|jitter|retrans/.test(k) || u === "Mbps") return {{ group: "network", unit: u || "Mbps" }};
+  if (/iops/.test(k) || u === "IOPS") return {{ group: "throughput", unit: u || "IOPS" }};
+  if (/(^|_)lat|clat|slat|await|_ms$/.test(k) || u === "ms") return {{ group: "latency", unit: u || "ms" }};
+  if (/mib|mb_s|mo_s|go_s|gb_s|bandwidth|throughput|read|write|lecture|ecriture/.test(k) || /\\/s$/i.test(u)) {{
+    if (/mem_used|memory_used/.test(k)) return {{ group: "ram", unit: u || "MiB" }};
+    return {{ group: "throughput", unit: u || "MiB/s" }};
+  }}
+  if (/ram_|mem_used|memory_used/.test(k)) return {{ group: "ram", unit: u || (/mib/i.test(k) ? "MiB" : "Go") }};
+  if (/error|erreur|ecc|ras_|throttle/.test(k)) return {{ group: "errors", unit: u || "err." }};
+  return {{ group: "other", unit: u || "" }};
+}}
+
+function niceViewerSeriesLabel(rawKey, res, payload) {{
+  const m = (res && res.metrics) || {{}};
+  const customMap = (m.series_labels && typeof m.series_labels === "object") ? m.series_labels : {{}};
+  const kNoPrefix = String(rawKey || "").replace(/^series\\./, "");
+  if (customMap[kNoPrefix]) return String(customMap[kNoPrefix]);
+  if (customMap[rawKey]) return String(customMap[rawKey]);
+
+  const staticMap = {{
+    ram_used_gb: "RAM utilisée (Go)", series_ram_used_gb: "RAM utilisée (Go)",
+    ram_temp: "RAM — température (DIMM max)", series_ram_temp: "RAM — température (DIMM max)",
+    ram_power: "RAM — puissance", series_ram_power: "RAM — puissance",
+    net_mbps: "Réseau — débit (Mbps)",
+  }};
+  if (staticMap[kNoPrefix]) return staticMap[kNoPrefix];
+
+  const cat = String((res && res.category) || "").toLowerCase();
+  const isCpuOrRam = /cpu|ram|stress/.test(cat) && !/gpu/.test(cat);
+  if (isCpuOrRam) {{
+    const cpuStatic = {{
+      temp: "CPU0 — température", series_temp: "CPU0 — température",
+      power: "CPU0 — puissance", series_power: "CPU0 — puissance",
+      freq: "CPU0 — fréquence", series_freq: "CPU0 — fréquence",
+      cpu_pct: "CPU0 — charge", series_cpu_pct: "CPU0 — charge",
+    }};
+    if (cpuStatic[kNoPrefix]) return cpuStatic[kNoPrefix];
+  }}
+
+  const mg = kNoPrefix.match(/^gpu(\\d+)_(.+)$/i);
+  if (mg) {{
+    const gi = mg[1];
+    const sub = mg[2].toLowerCase();
+    const gMap = {{
+      temp: "Cœur", temp_c: "Cœur", temp_hotspot: "Hotspot", hotspot: "Hotspot",
+      temp_vram: "VRAM", vram: "VRAM", power: "Puissance", voltage_v: "Tension (V)",
+      freq_graphics: "Fréq. GPU", freq_memory: "Fréq. VRAM", freq_request: "Fréq. demandée",
+      util: "Charge GPU (%)", mem_util: "VRAM utilisée (%)", mem_used_mib: "VRAM utilisée (MiB)",
+      fan_rpm: "Ventilateur 1 (RPM)", fan2_rpm: "Ventilateur 2 (RPM)",
+    }};
+    return `GPU ${{gi}} — ${{gMap[sub] || sub.replace(/_/g, " ")}}`;
+  }}
+
+  const msoc = kNoPrefix.match(/^(?:series_)?(temp|freq|power|cpu_pct)_s(\\d+)$/i);
+  if (msoc) {{
+    const kindMap = {{ temp: "température", freq: "fréquence", power: "puissance", cpu_pct: "charge" }};
+    return `CPU${{msoc[2]}} — ${{kindMap[msoc[1].toLowerCase()] || msoc[1]}}`;
+  }}
+
+  const mcpu = kNoPrefix.match(/^cpu(\\d+)_(temp|freq|power|cpu_pct)/i);
+  if (mcpu) {{
+    const kindMap = {{ temp: "température", freq: "fréquence", power: "puissance", cpu_pct: "charge" }};
+    return `CPU${{mcpu[1]}} — ${{kindMap[mcpu[2].toLowerCase()] || mcpu[2]}}`;
+  }}
+
+  const paths = String(m.path || "").split(",").map(s => s.trim()).filter(Boolean);
+  const mssd = kNoPrefix.match(/^ssd(\\d+)_(temp|power)$/i);
+  if (mssd) {{
+    const dev = (paths[+mssd[1]] || "").replace(/^\\/dev\\//, "") || ("Disque " + mssd[1]);
+    return `${{dev}} — ${{mssd[2].toLowerCase() === "power" ? "Puissance" : "Température"}}`;
+  }}
+  if (/^(series_)?(disk_)?(temp|power)$/i.test(kNoPrefix) && (/stock|fio|ssd|hdd/.test(cat))) {{
+    const dev = paths.length === 1 ? paths[0].replace(/^\\/dev\\//, "") : "Disque";
+    return `${{dev}} — ${{/power/i.test(kNoPrefix) ? "Puissance" : "Température"}}`;
+  }}
+  return kNoPrefix.replace(/^series_/, "").replace(/_/g, " ");
+}}
+
+function extractPayloadTests(payload) {{
+  if (!payload || typeof payload !== "object") return [];
+  const tests = [];
+
+  // 1) Séquence complète (capteurs continus)
+  const seq = payload.sequence_series;
+  if (seq && Array.isArray(seq.channels) && seq.channels.length) {{
+    const tRaw = Array.isArray(seq.t) ? seq.t : [];
+    const maxLen = Math.max(tRaw.length, ...seq.channels.map(c => (c.v || c.values || []).length), 0);
+    const tArr = tRaw.length >= 2 ? tRaw.map(Number) : Array.from({{ length: maxLen }}, (_, i) => i);
+    const curves = [];
+    seq.channels.forEach((c, ci) => {{
+      const vals = c.v || c.values || [];
+      if (!Array.isArray(vals) || vals.length < 2) return;
+      const numVals = vals.map(v => (v == null || v === "" || !Number.isFinite(+v)) ? null : +v);
+      if (!numVals.some(v => v != null)) return;
+      const cls = classifyViewerSeries(c.key || c.label || "", c.unit || "");
+      curves.push({{
+        key: "seq:" + String(c.key || ci),
+        label: String(c.label || c.key || ("Canal " + (ci + 1))),
+        unit: String(c.unit || cls.unit || ""),
+        group: cls.group,
+        t: tArr.slice(0, numVals.length),
+        y: numVals,
+      }});
+    }});
+    if (curves.length) {{
+      tests.push({{ key: "seq", label: "📈 Séquence complète (capteurs)", status: "ok", duration_s: tArr.length ? tArr[tArr.length - 1] : null, curves }});
+    }}
+  }}
+
+  // 2) Chaque résultat individuel de payload.results
+  (payload.results || []).forEach((res, idx) => {{
+    if (!res || typeof res !== "object") return;
+    const m = (res.metrics && typeof res.metrics === "object") ? res.metrics : {{}};
+    const nested = (m.series && typeof m.series === "object") ? m.series : {{}};
+    const nKeys = Object.keys(nested);
+    const nestedHasGpu = nKeys.some(k => /^gpu\\d+_/i.test(k));
+    const nestedHasDiskTemp = nKeys.some(k => /^ssd\\d+_temp$/i.test(k));
+    const nestedHasDiskPower = nKeys.some(k => /^ssd\\d+_power$/i.test(k));
+
+    let tRaw = nested.t || m.series_t || m.t || m.time || m.secs || [];
+    const candidateArrays = [];
+    const seenKeys = new Set();
+
+    const pushCandidate = (k, arr, prefix) => {{
+      if (["t", "series_t", "time", "secs"].includes(k)) return;
+      if (!Array.isArray(arr) || arr.length < 2) return;
+      if (nestedHasGpu && /^(series_)?(temp|power|freq_graphics|freq_memory)$/i.test(k)) return;
+      if (prefix === "series." && k === "disk_temp" && nestedHasDiskTemp) return;
+      if (prefix === "series." && k === "disk_power" && nestedHasDiskPower) return;
+      const numVals = arr.map(v => (v == null || v === "" || !Number.isFinite(+v)) ? null : +v);
+      if (!numVals.some(v => v != null)) return;
+      const fullKey = prefix + k;
+      if (seenKeys.has(fullKey) || seenKeys.has(k.replace(/^series_/, ""))) return;
+      seenKeys.add(fullKey);
+      seenKeys.add(k.replace(/^series_/, ""));
+      candidateArrays.push({{ key: fullKey, rawKey: k, values: numVals }});
+    }};
+
+    for (const [k, v] of Object.entries(nested)) pushCandidate(k, v, "series.");
+    for (const [k, v] of Object.entries(m)) {{
+      if (k !== "series") pushCandidate(k, v, "");
+    }}
+    if (!candidateArrays.length) return;
+
+    const maxLen = Math.max(Array.isArray(tRaw) ? tRaw.length : 0, ...candidateArrays.map(c => c.values.length), 0);
+    const tArr = (Array.isArray(tRaw) && tRaw.length >= 2)
+      ? tRaw.map(Number)
+      : Array.from({{ length: maxLen }}, (_, i) => i);
+
+    const curves = candidateArrays.map(c => {{
+      const cls = classifyViewerSeries(c.rawKey, "");
+      return {{
+        key: c.key,
+        label: niceViewerSeriesLabel(c.key, res, payload),
+        unit: cls.unit,
+        group: cls.group,
+        t: tArr.slice(0, c.values.length),
+        y: c.values,
+      }};
+    }});
+    tests.push({{
+      key: "res:" + idx,
+      label: `${{idx + 1}} — ${{res.name || ("Test #" + (idx + 1))}}`,
+      status: res.status || "ok",
+      duration_s: res.duration_s ?? (tArr.length ? tArr[tArr.length - 1] : null),
+      curves,
+    }});
+  }});
+
+  return tests;
+}}
+
 function populateChartChoices(p) {{
   const sel = document.getElementById("chartBenchSelect");
   if (!sel) return;
-  const opts = [];
-  (p.results || []).forEach((res, idx) => {{
-    const ser = ((res.metrics || {{}}).series) || {{}};
-    if (ser && Array.isArray(ser.t) && ser.t.length > 1) {{
-      opts.push({{ id: String(idx), label: res.name || ("Test #" + (idx + 1)), ser }});
-    }}
-  }});
-  if (p.sequence_series && Array.isArray(p.sequence_series.channels) && p.sequence_series.channels.length) {{
-    opts.unshift({{ id: "seq", label: "Séquence complète (capteurs)", seq: p.sequence_series }});
-  }}
+  const opts = extractPayloadTests(p);
   if (!opts.length) {{
     sel.innerHTML = "<option value=''>Aucune série temporelle dans ce JSON</option>";
     return;
   }}
   window._CHART_OPTS = opts;
-  sel.innerHTML = opts.map((o, i) => `<option value="${{i}}">${{esc(o.label)}}</option>`).join("");
+  sel.innerHTML = opts.map((o, i) => `<option value="${{i}}">${{esc(o.label)}} (${{o.curves.length}} courbes)</option>`).join("");
   drawDetailChart();
 }}
 
@@ -2089,45 +2340,894 @@ function drawDetailChart() {{
   if (!sel || !window._CHART_OPTS || sel.value === "") return;
   const item = window._CHART_OPTS[Number(sel.value)];
   const ctx = document.getElementById("detailCanvas");
-  if (!ctx) return;
+  if (!ctx || !item) return;
   if (CURRENT_CHART) CURRENT_CHART.destroy();
-  const palette = ["#f97316", "#38bdf8", "#a6e3a1", "#f38ba8", "#f9e2af", "#c084fc", "#2dd4bf"];
-  let labels = [];
-  let datasets = [];
 
-  if (item.seq) {{
-    const chs = item.seq.channels || [];
-    const tArr = Array.isArray(item.seq.t) ? item.seq.t : [];
-    const maxLen = Math.max(tArr.length, ...chs.map(c => (c.v || c.values || []).length), 0);
-    labels = tArr.length === maxLen
-      ? tArr.map(v => Number(v).toFixed(0) + " s")
-      : Array.from({{ length: maxLen }}, (_, i) => i + " s");
-    datasets = chs.slice(0, 12).map((c, i) => ({{
-      label: `${{c.label}} (${{c.unit || ""}})`,
-      data: c.v || c.values || [],
-      borderColor: palette[i % palette.length],
-      borderWidth: 1.8, pointRadius: 0, tension: 0.15,
-    }}));
-  }} else {{
-    const ser = item.ser;
-    labels = (ser.t || []).map(v => Number(v).toFixed(0) + " s");
-    const keys = Object.keys(ser).filter(k => k !== "t" && Array.isArray(ser[k]) && ser[k].some(x => x != null));
-    datasets = keys.slice(0, 12).map((k, i) => ({{
-      label: k, data: ser[k],
-      borderColor: palette[i % palette.length],
-      borderWidth: 1.8, pointRadius: 0, tension: 0.15,
-    }}));
-  }}
+  const datasets = item.curves.slice(0, 16).map((c, i) => ({{
+    label: c.unit ? `${{c.label}} (${{c.unit}})` : c.label,
+    data: c.t.slice(0, c.y.length).map((x, j) => ({{ x: +x, y: c.y[j] }})),
+    borderColor: CMP_PALETTE[i % CMP_PALETTE.length],
+    borderWidth: 1.8, pointRadius: 0, tension: 0.15, spanGaps: true,
+  }}));
 
   CURRENT_CHART = new Chart(ctx, {{
     type: "line",
-    data: {{ labels, datasets }},
+    data: {{ datasets }},
     options: {{
       responsive: true, maintainAspectRatio: false, animation: false,
-      plugins: {{ legend: {{ labels: {{ color: "#9ca3af" }} }} }},
-      scales: {{ x: {{ ticks: {{ color: "#9ca3af", maxTicksLimit: 12 }} }}, y: {{ ticks: {{ color: "#9ca3af" }} }} }}
+      interaction: {{ mode: "nearest", intersect: false }},
+      plugins: {{
+        legend: {{ labels: {{ color: "#9ca3af" }} }},
+        zoom: {{
+          pan: {{ enabled: true, mode: "x", modifierKey: "shift" }},
+          zoom: {{ drag: {{ enabled: true, threshold: 5 }}, wheel: {{ enabled: true, modifierKey: "ctrl" }}, mode: "x" }}
+        }}
+      }},
+      scales: {{
+        x: {{ type: "linear", title: {{ display: true, text: "Temps (s)", color: "#9ca3af" }}, ticks: {{ color: "#9ca3af", maxTicksLimit: 12 }} }},
+        y: {{ ticks: {{ color: "#9ca3af" }} }}
+      }}
     }}
   }});
+  ctx.ondblclick = () => {{ if (CURRENT_CHART && typeof CURRENT_CHART.resetZoom === "function") CURRENT_CHART.resetZoom(); }};
+}}
+
+/* ======================== COMPARATEUR MULTI-FICHIERS ======================== */
+
+function updateCompareBadge() {{
+  const b = document.getElementById("compareCountBadge");
+  if (b) b.textContent = String(COMPARE_CURVES.length || COMPARE_SOURCES.length || 0);
+}}
+
+let _CMP_TOAST_TIMER = null;
+function showCompareToast(msg) {{
+  const box = document.getElementById("cmpToast");
+  if (!box) return;
+  box.innerHTML = `<span>${{esc(msg)}}</span>
+    <button class="btn-accent" onclick="switchTab('compare'); document.getElementById('cmpToast').classList.add('hidden')">Ouvrir Comparateur</button>
+    <button onclick="document.getElementById('cmpToast').classList.add('hidden')">✕</button>`;
+  box.classList.remove("hidden");
+  clearTimeout(_CMP_TOAST_TIMER);
+  _CMP_TOAST_TIMER = setTimeout(() => box.classList.add("hidden"), 4500);
+}}
+
+function _extractSourceSummaryFromPayload(payload, reportMeta) {{
+  const r = reportMeta || {{}};
+  const meta = (payload && payload.metadata) || {{}};
+  const sys = (payload && payload.system) || {{}};
+  const verd = (payload && payload.verdict) || {{}};
+  const telGpus = ((payload && payload.telemetry_summary) || {{}}).gpus || [];
+  let throttle = Boolean(r.throttle_detected || telGpus.some(g => g && g.throttle_detected));
+  let critFaults = r.critical_faults_count != null ? Number(r.critical_faults_count || 0) : null;
+  if (Array.isArray(payload && payload.results)) {{
+    let countedCrit = 0;
+    payload.results.forEach(res => {{
+      const m = (res && res.metrics) || {{}};
+      if (m.throttle_detected) throttle = true;
+      (m.hardware_events || []).forEach(ev => {{
+        if (ev && ev.severity === "critical") countedCrit += 1;
+      }});
+    }});
+    if (critFaults == null) critFaults = countedCrit;
+  }}
+  if (critFaults == null) critFaults = 0;
+  const sysName = r.system_name || meta.system_name || sys.name || "Rapport";
+  const dt = (r.exported_at || payload.exported_at || "").slice(0, 16).replace("T", " ");
+  return {{
+    systemName: sysName,
+    serial: r.serial || meta.serial || "",
+    dirPath: r.dir_rel_path || "",
+    fileName: r.file_name || "",
+    exportedAt: dt,
+    verdictStatus: r.verdict_status || verd.status || "NON_EVALUE",
+    verdictLabel: r.verdict_label || verd.label || "Non évalué",
+    throttleDetected: throttle,
+    criticalFaults: critFaults,
+  }};
+}}
+
+function addCompareSourceFromPayload(payload, reportMeta, customLabel, openAfter = false) {{
+  const tests = extractPayloadTests(payload);
+  if (!tests.length) {{
+    showCompareToast("Aucune courbe temporelle exploitable dans ce fichier.");
+    return null;
+  }}
+  const info = _extractSourceSummaryFromPayload(payload, reportMeta);
+  const uid = "S" + (COMPARE_UID_SEQ++);
+  const defaultName = customLabel || `${{info.systemName}}${{info.exportedAt ? " · " + info.exportedAt.slice(5, 16) : ""}}`;
+  const color = CMP_PALETTE[(COMPARE_SOURCES.length) % CMP_PALETTE.length];
+  const src = {{
+    uid,
+    reportId: reportMeta ? Number(reportMeta.id || 0) : 0,
+    color,
+    label: defaultName,
+    customName: defaultName,
+    sourceInfo: info,
+    payload,
+    tests,
+    selectedTestKey: tests[0].key,
+    metricFilter: "all",
+  }};
+  COMPARE_SOURCES.push(src);
+  updateCompareBadge();
+  renderReports();
+  if (openAfter) {{
+    switchTab("compare");
+  }} else if (ACTIVE_TAB === "compare") {{
+    renderCompareView();
+  }} else {{
+    showCompareToast(`${{defaultName}} ajouté (${{tests.length}} test(s) avec courbes)`);
+  }}
+  return src;
+}}
+
+async function addReportToCompare(reportId, openAfter = false) {{
+  const rid = Number(reportId);
+  if (!rid) return;
+  let det = null;
+  const openSlot = OPEN_REPORTS.find(s => s.id === rid);
+  if (openSlot && openSlot.data) {{
+    det = openSlot.data;
+  }} else {{
+    const resp = await fetch(`/api/report/${{rid}}`);
+    if (!resp.ok) return;
+    det = await resp.json();
+  }}
+  if (!det || !det.payload) {{
+    showCompareToast("Impossible de lire les séries JSON de ce rapport.");
+    return;
+  }}
+  addCompareSourceFromPayload(det.payload, det.report, null, openAfter);
+}}
+
+async function addSelectedIndexedReportToCompare() {{
+  const sel = document.getElementById("cmpReportPicker");
+  if (!sel || !sel.value) return;
+  await addReportToCompare(Number(sel.value), false);
+}}
+
+function duplicateCompareSource(uid) {{
+  const src = COMPARE_SOURCES.find(s => s.uid === uid);
+  if (!src) return;
+  const nextTest = src.tests.find(t => t.key !== src.selectedTestKey) || src.tests[0];
+  const clone = addCompareSourceFromPayload(src.payload, {{
+    id: src.reportId,
+    system_name: src.sourceInfo.systemName,
+    serial: src.sourceInfo.serial,
+    dir_rel_path: src.sourceInfo.dirPath,
+    file_name: src.sourceInfo.fileName,
+    exported_at: src.sourceInfo.exportedAt,
+    verdict_status: src.sourceInfo.verdictStatus,
+    verdict_label: src.sourceInfo.verdictLabel,
+    throttle_detected: src.sourceInfo.throttleDetected ? 1 : 0,
+    critical_faults_count: src.sourceInfo.criticalFaults,
+  }}, `${{src.customName}} (copie)`);
+  if (clone && nextTest) {{
+    clone.selectedTestKey = nextTest.key;
+    renderCompareView();
+  }}
+}}
+
+async function parseBenchSuiteInputFile(file) {{
+  const text = await file.text();
+  const low = file.name.toLowerCase();
+  if (low.endsWith(".html") || low.endsWith(".htm") || text.trimStart().startsWith("<")) {{
+    const doc = new DOMParser().parseFromString(text, "text/html");
+    const el = doc.getElementById("payload");
+    if (!el || !el.textContent) throw new Error(`Payload BenchSuite introuvable dans ${{file.name}}`);
+    return JSON.parse(el.textContent);
+  }}
+  return JSON.parse(text);
+}}
+
+async function importExternalCompareFiles(fileList) {{
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  let added = 0;
+  for (const f of files) {{
+    try {{
+      const payload = await parseBenchSuiteInputFile(f);
+      const res = addCompareSourceFromPayload(payload, {{ file_name: f.name }}, f.name.replace(/\\.(json|html?)$/i, ""), false);
+      if (res) added += 1;
+    }} catch (err) {{
+      alert(`Erreur lecture ${{f.name}} : ${{err.message || err}}`);
+    }}
+  }}
+  if (added && ACTIVE_TAB === "compare") renderCompareView();
+}}
+
+function removeCompareSource(uid) {{
+  COMPARE_SOURCES = COMPARE_SOURCES.filter(s => s.uid !== uid);
+  COMPARE_CURVES = COMPARE_CURVES.filter(c => c.sourceUid !== uid);
+  updateCompareBadge();
+  renderReports();
+  renderCompareView();
+}}
+
+function clearCompareAll() {{
+  COMPARE_SOURCES = [];
+  COMPARE_CURVES = [];
+  COMPARE_OPT.xMin = null;
+  COMPARE_OPT.xMax = null;
+  updateCompareBadge();
+  renderReports();
+  renderCompareView();
+}}
+
+function setCompareSourceName(uid, val) {{
+  const src = COMPARE_SOURCES.find(s => s.uid === uid);
+  if (!src) return;
+  const oldPrefix = src.customName + " · ";
+  src.customName = String(val || "").trim() || src.label;
+  COMPARE_CURVES.forEach(c => {{
+    if (c.sourceUid === uid && c.label.startsWith(oldPrefix)) {{
+      c.label = src.customName + " · " + c.label.slice(oldPrefix.length);
+    }}
+  }});
+  drawCompareChart();
+  renderCompareActiveRows();
+  renderCompareSummary();
+}}
+
+function setCompareSourceTest(uid, testKey) {{
+  const src = COMPARE_SOURCES.find(s => s.uid === uid);
+  if (!src) return;
+  src.selectedTestKey = testKey;
+  renderCompareView();
+}}
+
+function setCompareSourceMetricFilter(uid, grp) {{
+  const src = COMPARE_SOURCES.find(s => s.uid === uid);
+  if (!src) return;
+  src.metricFilter = grp || "all";
+  renderCompareView();
+}}
+
+function _suggestAxisForCurve(curveUnit) {{
+  if (!COMPARE_CURVES.length) return "y";
+  const y1Curve = COMPARE_CURVES.find(c => c.axis === "y");
+  if (!y1Curve) return "y";
+  const u1 = String(y1Curve.unit || "").trim();
+  const uNew = String(curveUnit || "").trim();
+  if (!u1 || !uNew || u1 === uNew) return "y";
+  return "y1";
+}}
+
+function toggleCompareCurve(uid, testKey, curveKey, checked) {{
+  const src = COMPARE_SOURCES.find(s => s.uid === uid);
+  if (!src) return;
+  const test = src.tests.find(t => t.key === testKey);
+  if (!test) return;
+  const curve = test.curves.find(c => c.key === curveKey);
+  if (!curve) return;
+
+  const existingIdx = COMPARE_CURVES.findIndex(c => c.sourceUid === uid && c.testKey === testKey && c.curveKey === curveKey);
+  if (checked && existingIdx === -1) {{
+    const cid = "C" + (COMPARE_UID_SEQ++);
+    const color = CMP_PALETTE[COMPARE_CURVES.length % CMP_PALETTE.length];
+    COMPARE_CURVES.push({{
+      cid,
+      sourceUid: uid,
+      testKey,
+      curveKey,
+      label: `${{src.customName}} · ${{curve.label}}`,
+      unit: curve.unit || "",
+      group: curve.group || "other",
+      color,
+      dash: "solid",
+      axis: _suggestAxisForCurve(curve.unit),
+      hidden: false,
+    }});
+  }} else if (!checked && existingIdx !== -1) {{
+    COMPARE_CURVES.splice(existingIdx, 1);
+  }}
+  updateCompareBadge();
+  renderCompareView();
+}}
+
+function checkAllCompareSourceCurves(uid, checkFlag) {{
+  const src = COMPARE_SOURCES.find(s => s.uid === uid);
+  if (!src) return;
+  const test = src.tests.find(t => t.key === src.selectedTestKey) || src.tests[0];
+  if (!test) return;
+  const grp = src.metricFilter || "all";
+  const targets = test.curves.filter(c => grp === "all" || c.group === grp);
+  targets.forEach(c => {{
+    const idx = COMPARE_CURVES.findIndex(x => x.sourceUid === uid && x.testKey === test.key && x.curveKey === c.key);
+    if (checkFlag && idx === -1) {{
+      COMPARE_CURVES.push({{
+        cid: "C" + (COMPARE_UID_SEQ++),
+        sourceUid: uid,
+        testKey: test.key,
+        curveKey: c.key,
+        label: `${{src.customName}} · ${{c.label}}`,
+        unit: c.unit || "",
+        group: c.group || "other",
+        color: CMP_PALETTE[COMPARE_CURVES.length % CMP_PALETTE.length],
+        dash: "solid",
+        axis: _suggestAxisForCurve(c.unit),
+        hidden: false,
+      }});
+    }} else if (!checkFlag && idx !== -1) {{
+      COMPARE_CURVES.splice(idx, 1);
+    }}
+  }});
+  updateCompareBadge();
+  renderCompareView();
+}}
+
+function updateCompareCurve(cid, field, val) {{
+  const c = COMPARE_CURVES.find(x => x.cid === cid);
+  if (!c) return;
+  c[field] = val;
+  drawCompareChart();
+  renderCompareLegend();
+  renderCompareSummary();
+}}
+
+function toggleCompareCurveVisibility(cid) {{
+  const c = COMPARE_CURVES.find(x => x.cid === cid);
+  if (!c) return;
+  c.hidden = !c.hidden;
+  drawCompareChart();
+  renderCompareLegend();
+  renderCompareActiveRows();
+  renderCompareSummary();
+}}
+
+function isolateCompareCurve(cid) {{
+  const othersHidden = COMPARE_CURVES.every(x => x.cid === cid || x.hidden);
+  COMPARE_CURVES.forEach(x => {{ x.hidden = othersHidden ? false : (x.cid !== cid); }});
+  drawCompareChart();
+  renderCompareLegend();
+  renderCompareActiveRows();
+  renderCompareSummary();
+}}
+
+function removeCompareCurve(cid) {{
+  COMPARE_CURVES = COMPARE_CURVES.filter(x => x.cid !== cid);
+  updateCompareBadge();
+  renderCompareView();
+}}
+
+function setCompareOpt(field, val) {{
+  COMPARE_OPT[field] = val;
+  if (field === "xMode") {{
+    COMPARE_OPT.xMin = null;
+    COMPARE_OPT.xMax = null;
+  }}
+  drawCompareChart();
+  renderCompareSummary();
+}}
+
+function resetCompareZoom() {{
+  COMPARE_OPT.xMin = null;
+  COMPARE_OPT.xMax = null;
+  if (COMPARE_CHART && typeof COMPARE_CHART.resetZoom === "function") COMPARE_CHART.resetZoom();
+  const btn = document.getElementById("cmpResetZoomBtn");
+  if (btn) btn.classList.add("hidden");
+  renderCompareSummary();
+}}
+
+function _resolveCurveSeries(c) {{
+  const src = COMPARE_SOURCES.find(s => s.uid === c.sourceUid);
+  if (!src) return null;
+  const test = src.tests.find(t => t.key === c.testKey);
+  if (!test) return null;
+  const curve = test.curves.find(k => k.key === c.curveKey);
+  if (!curve) return null;
+  return {{ src, test, curve }};
+}}
+
+function _buildPointsForCurve(curve, xMode) {{
+  const t = curve.t || [];
+  const y = curve.y || [];
+  const n = Math.min(t.length, y.length);
+  if (!n) return [];
+  const t0 = Number(t[0] || 0);
+  const tEnd = Number(t[n - 1] || t0);
+  const span = tEnd - t0;
+  const pts = [];
+  for (let i = 0; i < n; i++) {{
+    const yv = y[i];
+    if (yv == null || !Number.isFinite(yv)) continue;
+    let xv = Number(t[i]);
+    if (xMode === "percent") {{
+      xv = span > 0 ? ((xv - t0) / span) * 100 : (n > 1 ? (i / (n - 1)) * 100 : 0);
+    }}
+    pts.push({{ x: xv, y: yv }});
+  }}
+  return pts;
+}}
+
+function renderCompareView() {{
+  const root = document.getElementById("view-compare");
+  if (!root) return;
+
+  const repOpts = (STATE.reports || []).map(r => {{
+    const dt = reportDisplayDate(r);
+    const dir = r.dir_rel_path && r.dir_rel_path !== "." ? `[${{r.dir_rel_path}}] ` : "";
+    return `<option value="${{r.id}}">${{esc(dir)}}${{esc(r.system_name || r.file_name)}} — ${{esc(dt)}} (${{esc(r.serial || "sans S/N")}})</option>`;
+  }}).join("");
+
+  const sourcesHtml = COMPARE_SOURCES.length
+    ? COMPARE_SOURCES.map(src => {{
+        const test = src.tests.find(t => t.key === src.selectedTestKey) || src.tests[0];
+        const groupsPresent = ["all", ...Array.from(new Set((test ? test.curves : []).map(c => c.group)))];
+        const grp = groupsPresent.includes(src.metricFilter) ? src.metricFilter : "all";
+        const visibleCurves = (test ? test.curves : []).filter(c => grp === "all" || c.group === grp);
+        const info = src.sourceInfo || {{}};
+        const badges = [verdictBadge(info.verdictStatus, info.verdictLabel)];
+        if (info.throttleDetected) badges.push('<span class="pill p-warn">⚠ Throttling</span>');
+        if (info.criticalFaults) badges.push(`<span class="pill p-err">✘ ${{info.criticalFaults}} panne(s)</span>`);
+        if (info.serial) badges.push(`<span class="pill p-muted">S/N ${{esc(info.serial)}}</span>`);
+
+        const testOpts = src.tests.map(t => `<option value="${{esc(t.key)}}" ${{t.key === test.key ? "selected" : ""}}>${{esc(t.label)}} (${{t.curves.length}})</option>`).join("");
+        const grpOpts = groupsPresent.map(g => `<option value="${{g}}" ${{g === grp ? "selected" : ""}}>${{esc((CMP_GROUPS[g] || {{ label: g }}).label)}}</option>`).join("");
+        const curveRows = visibleCurves.map(c => {{
+          const checked = COMPARE_CURVES.some(x => x.sourceUid === src.uid && x.testKey === test.key && x.curveKey === c.key);
+          const uTxt = c.unit ? ` (${{esc(c.unit)}})` : "";
+          return `<div class="cmp-curve-opt">
+            <label title="${{esc(c.label)}}">
+              <input type="checkbox" ${{checked ? "checked" : ""}} onchange="toggleCompareCurve(${{escJs(src.uid)}}, ${{escJs(test.key)}}, ${{escJs(c.key)}}, this.checked)">
+              <span class="cmp-cname">${{esc(c.label)}}${{uTxt}}</span>
+            </label>
+            <span style="color:var(--muted);font-size:11px;flex-shrink:0">${{c.t.length}} pts</span>
+          </div>`;
+        }}).join("");
+
+        return `<div class="cmp-source-card" style="border-left-color:${{src.color}}">
+          <div class="cmp-source-head">
+            <span class="pill p-info" style="flex-shrink:0">${{esc(src.uid)}}</span>
+            <input type="text" value="${{esc(src.customName)}}" oninput="setCompareSourceName(${{escJs(src.uid)}}, this.value)" title="Nom affiché de cette source">
+            <button title="Dupliquer cette source pour sélectionner un autre test du même fichier" onclick="duplicateCompareSource(${{escJs(src.uid)}})">➕ Test</button>
+            <button title="Retirer cette source" onclick="removeCompareSource(${{escJs(src.uid)}})">✕</button>
+          </div>
+          <div class="links">${{badges.join("")}}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <select style="flex:2;min-width:160px" onchange="setCompareSourceTest(${{escJs(src.uid)}}, this.value)">${{testOpts}}</select>
+            <select style="flex:1;min-width:110px" onchange="setCompareSourceMetricFilter(${{escJs(src.uid)}}, this.value)">${{grpOpts}}</select>
+          </div>
+          <div class="links">
+            <button onclick="checkAllCompareSourceCurves(${{escJs(src.uid)}}, true)">☑ Tout cocher (filtre)</button>
+            <button onclick="checkAllCompareSourceCurves(${{escJs(src.uid)}}, false)">☐ Tout décocher</button>
+          </div>
+          <div class="cmp-curve-list">${{curveRows || '<span style="color:var(--muted)">Aucune courbe dans ce filtre.</span>'}}</div>
+        </div>`;
+      }}).join("")
+    : `<p style="color:var(--muted);margin:6px 0 0">Ajoutez au moins deux rapports (via le menu ci-dessus, le bouton <b>📈 +Comp.</b> dans <i>Rapports</i>, ou en important des fichiers <code>.json</code> / <code>.html</code>) puis cochez les courbes à superposer.</p>`;
+
+  root.innerHTML = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">
+        <div>
+          <h2 style="margin:0;font-size:16px">📈 Comparateur libre de courbes multi-fichiers</h2>
+          <small style="color:var(--muted)">Piochez des courbes précises dans différents rapports (.json ou .html), comparez deux tests d'un même serveur ou plusieurs machines ensemble.</small>
+        </div>
+        <div class="links">
+          ${{COMPARE_SOURCES.length ? '<button onclick="clearCompareAll()">🗑 Tout vider</button>' : ""}}
+        </div>
+      </div>
+
+      <div class="toolbar" style="margin-bottom:10px">
+        <select id="cmpReportPicker" style="flex:1;min-width:260px">
+          <option value="">-- Choisir un rapport indexé (${{(STATE.reports || []).length}}) --</option>
+          ${{repOpts}}
+        </select>
+        <button class="btn-accent" onclick="addSelectedIndexedReportToCompare()">➕ Ajouter ce rapport</button>
+        <label class="cmp-dropzone" id="cmpDropzone" title="Glisser-déposer ou sélectionner des fichiers .json / .html externes">
+          📂 Importer .json / .html
+          <input type="file" id="cmpFileInput" multiple accept=".json,.html,.htm,application/json,text/html" style="display:none" onchange="importExternalCompareFiles(this.files); this.value='';">
+        </label>
+      </div>
+
+      <div class="cmp-sources-grid">${{sourcesHtml}}</div>
+    </div>
+
+    <div class="card ${{COMPARE_CURVES.length ? "" : "hidden"}}" id="cmpChartCard">
+      <div class="toolbar" style="justify-content:space-between;margin-bottom:8px">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <select onchange="setCompareOpt('xMode', this.value)">
+            <option value="seconds" ${{COMPARE_OPT.xMode === "seconds" ? "selected" : ""}}>Axe X : Temps réel (secondes)</option>
+            <option value="percent" ${{COMPARE_OPT.xMode === "percent" ? "selected" : ""}}>Axe X : Durée normalisée (0–100 %)</option>
+          </select>
+          <label class="check-inline"><input type="checkbox" ${{COMPARE_OPT.yZero ? "checked" : ""}} onchange="setCompareOpt('yZero', this.checked)"> Axe Y à 0</label>
+          <label class="check-inline"><input type="checkbox" ${{COMPARE_OPT.smooth ? "checked" : ""}} onchange="setCompareOpt('smooth', this.checked)"> Lissage</label>
+          <button id="cmpResetZoomBtn" class="hidden" onclick="resetCompareZoom()">↺ Réinitialiser zoom</button>
+        </div>
+        <div class="links">
+          <button onclick="exportComparePng(false)">📷 Copier PNG</button>
+          <button onclick="exportComparePng(true)">💾 Télécharger PNG</button>
+          <button onclick="exportCompareCsv()">⬇ CSV courbes</button>
+          <button onclick="exportCompareSummaryCsv()">⬇ CSV synthèse</button>
+        </div>
+      </div>
+      <div id="cmpLegend" class="cmp-legend"></div>
+      <div class="cmp-chart-box"><canvas id="compareCanvas"></canvas></div>
+      <details style="margin-top:12px" open>
+        <summary style="cursor:pointer;font-weight:700;color:var(--accent)">⚙ Personnaliser les courbes actives (${{COMPARE_CURVES.length}})</summary>
+        <div id="cmpActiveRows" class="cmp-active-list"></div>
+      </details>
+    </div>
+
+    <div class="card ${{COMPARE_CURVES.length ? "" : "hidden"}}" id="cmpSummaryBox"></div>
+  `;
+
+  const dz = document.getElementById("cmpDropzone");
+  if (dz) {{
+    dz.addEventListener("dragover", e => {{ e.preventDefault(); dz.classList.add("dragover"); }});
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", e => {{
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      if (e.dataTransfer && e.dataTransfer.files) importExternalCompareFiles(e.dataTransfer.files);
+    }});
+  }}
+
+  if (COMPARE_CURVES.length) {{
+    renderCompareLegend();
+    renderCompareActiveRows();
+    drawCompareChart();
+    renderCompareSummary();
+  }} else if (COMPARE_CHART) {{
+    COMPARE_CHART.destroy();
+    COMPARE_CHART = null;
+  }}
+}}
+
+function renderCompareLegend() {{
+  const box = document.getElementById("cmpLegend");
+  if (!box) return;
+  const ctrl = `<button onclick="COMPARE_CURVES.forEach(c=>c.hidden=false); drawCompareChart(); renderCompareLegend(); renderCompareActiveRows(); renderCompareSummary()">Tout afficher</button>
+    <button onclick="COMPARE_CURVES.forEach(c=>c.hidden=true); drawCompareChart(); renderCompareLegend(); renderCompareActiveRows(); renderCompareSummary()">Tout masquer</button>
+    <span style="color:var(--muted);font-size:11px">(Clic = masquer · Alt+Clic = isoler · Glisser sur le graphe = zoomer · Double-clic = reset)</span>`;
+  const items = COMPARE_CURVES.map(c => {{
+    const sty = c.dash === "dashed" ? "dashed" : c.dash === "dotted" ? "dotted" : "solid";
+    const ax = c.axis === "y1" ? " [Y2]" : "";
+    return `<span class="cmp-legend-item ${{c.hidden ? "muted" : ""}}" title="Clic: masquer/afficher · Alt+Clic: isoler"
+      onclick="if(event.altKey||event.shiftKey||event.ctrlKey){{isolateCompareCurve(${{escJs(c.cid)}})}}else{{toggleCompareCurveVisibility(${{escJs(c.cid)}})}}">
+      <span class="cmp-legend-line" style="border-top-style:${{sty}};border-top-color:${{c.color}}"></span>
+      <span>${{esc(c.label)}}${{c.unit ? " (" + esc(c.unit) + ")" : ""}}${{ax}}</span>
+    </span>`;
+  }}).join("");
+  box.innerHTML = items + `<div style="width:100%;display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:4px">${{ctrl}}</div>`;
+}}
+
+function renderCompareActiveRows() {{
+  const box = document.getElementById("cmpActiveRows");
+  if (!box) return;
+  box.innerHTML = COMPARE_CURVES.map(c => `
+    <div class="cmp-active-row">
+      <input type="color" value="${{esc(c.color)}}" onchange="updateCompareCurve(${{escJs(c.cid)}}, 'color', this.value)" title="Couleur">
+      <input type="text" value="${{esc(c.label)}}" oninput="updateCompareCurve(${{escJs(c.cid)}}, 'label', this.value)" title="Libellé de la courbe">
+      <select onchange="updateCompareCurve(${{escJs(c.cid)}}, 'dash', this.value)" title="Style de trait">
+        <option value="solid" ${{c.dash === "solid" ? "selected" : ""}}>Trait plein</option>
+        <option value="dashed" ${{c.dash === "dashed" ? "selected" : ""}}>Tirets</option>
+        <option value="dotted" ${{c.dash === "dotted" ? "selected" : ""}}>Pointillés</option>
+        <option value="dashdot" ${{c.dash === "dashdot" ? "selected" : ""}}>Tiret-point</option>
+      </select>
+      <select onchange="updateCompareCurve(${{escJs(c.cid)}}, 'axis', this.value)" title="Axe Y">
+        <option value="y" ${{c.axis === "y" ? "selected" : ""}}>Axe Y1 (gauche)</option>
+        <option value="y1" ${{c.axis === "y1" ? "selected" : ""}}>Axe Y2 (droite)</option>
+      </select>
+      <button onclick="toggleCompareCurveVisibility(${{escJs(c.cid)}})" title="Afficher / Masquer">${{c.hidden ? "👁‍🗨" : "👁"}}</button>
+      <button onclick="removeCompareCurve(${{escJs(c.cid)}})" title="Retirer cette courbe">✕</button>
+    </div>`).join("");
+}}
+
+function drawCompareChart() {{
+  const canvas = document.getElementById("compareCanvas");
+  if (!canvas) return;
+  if (typeof Chart === "undefined") {{
+    if (canvas.parentElement) canvas.parentElement.innerHTML = '<p style="color:var(--muted)">Chart.js non disponible (vérifiez <code>third_party/chartjs/</code>).</p>';
+    return;
+  }}
+  if (COMPARE_CHART) {{
+    COMPARE_CHART.destroy();
+    COMPARE_CHART = null;
+  }}
+
+  const isLight = document.body.classList.contains("light");
+  const txtCol = isLight ? "#334155" : "#9ca3af";
+  const gridCol = isLight ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.07)";
+
+  const datasets = [];
+  const y1Units = new Set();
+  const y2Units = new Set();
+
+  COMPARE_CURVES.forEach(c => {{
+    const res = _resolveCurveSeries(c);
+    if (!res) return;
+    const pts = _buildPointsForCurve(res.curve, COMPARE_OPT.xMode);
+    if (!pts.length) return;
+    if (!c.hidden) {{
+      if (c.axis === "y1") {{ if (c.unit) y2Units.add(c.unit); }}
+      else {{ if (c.unit) y1Units.add(c.unit); }}
+    }}
+    datasets.push({{
+      label: c.unit ? `${{c.label}} (${{c.unit}})` : c.label,
+      data: pts,
+      yAxisID: c.axis === "y1" ? "y1" : "y",
+      borderColor: c.color,
+      backgroundColor: c.color,
+      borderWidth: 2,
+      borderDash: CMP_DASHES[c.dash] || [],
+      pointRadius: 0,
+      pointHoverRadius: 4,
+      tension: COMPARE_OPT.smooth ? 0.2 : 0,
+      spanGaps: true,
+      hidden: !!c.hidden,
+    }});
+  }});
+
+  const hasY2 = COMPARE_CURVES.some(c => !c.hidden && c.axis === "y1");
+  const onZoomDone = ({{ chart }}) => {{
+    const sx = chart.scales && chart.scales.x;
+    if (sx) {{
+      COMPARE_OPT.xMin = sx.min;
+      COMPARE_OPT.xMax = sx.max;
+    }}
+    const btn = document.getElementById("cmpResetZoomBtn");
+    if (btn) btn.classList.remove("hidden");
+    renderCompareSummary();
+  }};
+
+  COMPARE_CHART = new Chart(canvas, {{
+    type: "line",
+    data: {{ datasets }},
+    options: {{
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      parsing: false,
+      normalized: true,
+      interaction: {{ mode: "nearest", intersect: false }},
+      plugins: {{
+        legend: {{ display: false }},
+        tooltip: {{
+          callbacks: {{
+            title: items => items.length ? (COMPARE_OPT.xMode === "percent" ? `${{Number(items[0].parsed.x).toFixed(1)}} %` : `${{Number(items[0].parsed.x).toFixed(1)}} s`) : "",
+            label: item => `${{item.dataset.label}} : ${{Number(item.parsed.y).toFixed(2)}}`,
+          }}
+        }},
+        zoom: {{
+          limits: {{ x: {{ min: "original", max: "original", minRange: 0.5 }} }},
+          pan: {{ enabled: true, mode: "x", modifierKey: "shift", onPanComplete: onZoomDone }},
+          zoom: {{
+            drag: {{ enabled: true, threshold: 5, backgroundColor: "rgba(249,115,22,0.16)", borderColor: "rgba(249,115,22,0.5)", borderWidth: 1 }},
+            wheel: {{ enabled: true, modifierKey: "ctrl" }},
+            pinch: {{ enabled: true }},
+            mode: "x",
+            onZoomComplete: onZoomDone,
+          }}
+        }}
+      }},
+      scales: {{
+        x: {{
+          type: "linear",
+          min: COMPARE_OPT.xMin != null ? COMPARE_OPT.xMin : undefined,
+          max: COMPARE_OPT.xMax != null ? COMPARE_OPT.xMax : undefined,
+          title: {{ display: true, text: COMPARE_OPT.xMode === "percent" ? "Progression (% durée)" : "Temps (secondes)", color: txtCol }},
+          ticks: {{ color: txtCol, maxTicksLimit: 12 }},
+          grid: {{ color: gridCol }},
+        }},
+        y: {{
+          position: "left",
+          beginAtZero: !!COMPARE_OPT.yZero,
+          title: {{ display: true, text: y1Units.size ? `Axe Y1 (${{Array.from(y1Units).join(" / ")}})` : "Axe Y1", color: txtCol }},
+          ticks: {{ color: txtCol }},
+          grid: {{ color: gridCol }},
+        }},
+        y1: {{
+          position: "right",
+          display: hasY2,
+          beginAtZero: !!COMPARE_OPT.yZero,
+          title: {{ display: true, text: y2Units.size ? `Axe Y2 (${{Array.from(y2Units).join(" / ")}})` : "Axe Y2", color: txtCol }},
+          ticks: {{ color: txtCol }},
+          grid: {{ drawOnChartArea: false }},
+        }}
+      }}
+    }}
+  }});
+  canvas.ondblclick = () => resetCompareZoom();
+}}
+
+function _computeCompareSummaryRows() {{
+  const rows = [];
+  COMPARE_CURVES.forEach(c => {{
+    const res = _resolveCurveSeries(c);
+    if (!res) return;
+    let pts = _buildPointsForCurve(res.curve, COMPARE_OPT.xMode);
+    if (COMPARE_OPT.xMin != null && COMPARE_OPT.xMax != null) {{
+      pts = pts.filter(p => p.x >= COMPARE_OPT.xMin && p.x <= COMPARE_OPT.xMax);
+    }}
+    const ys = pts.map(p => p.y);
+    const minV = ys.length ? Math.min(...ys) : null;
+    const maxV = ys.length ? Math.max(...ys) : null;
+    const avgV = ys.length ? (ys.reduce((a, b) => a + b, 0) / ys.length) : null;
+    const lastV = ys.length ? ys[ys.length - 1] : null;
+    const dur = (res.curve.t && res.curve.t.length > 1)
+      ? (Number(res.curve.t[res.curve.t.length - 1]) - Number(res.curve.t[0]))
+      : null;
+    const inf = res.src.sourceInfo || {{}};
+    const hwAlerts = [];
+    if (inf.throttleDetected) hwAlerts.push("⚠ Throttling");
+    if (inf.criticalFaults) hwAlerts.push(`✘ ${{inf.criticalFaults}} panne(s)`);
+    rows.push({{
+      cid: c.cid,
+      hidden: !!c.hidden,
+      color: c.color,
+      label: c.label,
+      source: `${{res.src.customName}}${{inf.dirPath && inf.dirPath !== "." ? " (" + inf.dirPath + ")" : ""}}`,
+      test: res.test.label,
+      unit: c.unit || "—",
+      axis: c.axis === "y1" ? "Y2" : "Y1",
+      points: ys.length,
+      duration_s: dur != null ? dur.toFixed(1) : "—",
+      min: minV != null ? minV.toFixed(2) : "—",
+      avg: avgV != null ? avgV.toFixed(2) : "—",
+      max: maxV != null ? maxV.toFixed(2) : "—",
+      last: lastV != null ? lastV.toFixed(2) : "—",
+      verdict: inf.verdictLabel || inf.verdictStatus || "—",
+      verdictStatus: inf.verdictStatus || "",
+      hwAlerts: hwAlerts.join(" · ") || "RAS",
+    }});
+  }});
+  return rows;
+}}
+
+function renderCompareSummary() {{
+  const box = document.getElementById("cmpSummaryBox");
+  if (!box) return;
+  const rows = _computeCompareSummaryRows();
+  const zoomNote = (COMPARE_OPT.xMin != null && COMPARE_OPT.xMax != null)
+    ? ` <span class="pill p-info">Fenêtre zoomée : ${{Number(COMPARE_OPT.xMin).toFixed(1)}} → ${{Number(COMPARE_OPT.xMax).toFixed(1)}}</span>`
+    : "";
+  box.innerHTML = `
+    <h3 style="margin:0 0 8px">Synthèse comparative${{zoomNote}}</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>Courbe</th><th>Source</th><th>Test</th><th>Axe</th>
+          <th>Points</th><th>Durée (s)</th><th>Min</th><th>Moy</th><th>Max</th><th>Dernier</th><th>Matériel &amp; Verdict</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${{rows.map(r => `<tr style="${{r.hidden ? "opacity:0.45" : ""}}">
+          <td><span style="display:inline-block;width:10px;height:10px;border-radius:999px;background:${{esc(r.color)}};margin-right:6px"></span><b>${{esc(r.label)}}</b></td>
+          <td>${{esc(r.source)}}</td>
+          <td>${{esc(r.test)}}</td>
+          <td><span class="pill p-muted">${{esc(r.axis)}} (${{esc(r.unit)}})</span></td>
+          <td>${{r.points}}</td>
+          <td>${{esc(r.duration_s)}}</td>
+          <td>${{esc(r.min)}}</td>
+          <td><b>${{esc(r.avg)}}</b></td>
+          <td><b>${{esc(r.max)}}</b></td>
+          <td>${{esc(r.last)}}</td>
+          <td>${{verdictBadge(r.verdictStatus, r.verdict)}} <small style="color:var(--muted)">${{esc(r.hwAlerts)}}</small></td>
+        </tr>`).join("")}}
+      </tbody>
+    </table>`;
+}}
+
+function exportComparePng(downloadFlag) {{
+  const canvas = document.getElementById("compareCanvas");
+  if (!canvas || !canvas.width) return;
+  const isLight = document.body.classList.contains("light");
+  const bg = isLight ? "#ffffff" : "#141414";
+  const fg = isLight ? "#18181b" : "#ececec";
+  const mu = isLight ? "#52525b" : "#9ca3af";
+  const pad = 22;
+  const vis = COMPARE_CURVES.filter(c => !c.hidden);
+  const rowH = 20;
+  const legendRows = Math.max(1, Math.ceil(vis.length / 2));
+  const headH = 52 + legendRows * rowH + 10;
+
+  const out = document.createElement("canvas");
+  out.width = canvas.width + 2 * pad;
+  out.height = canvas.height + headH + pad;
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.textBaseline = "top";
+  ctx.fillStyle = fg;
+  ctx.font = "700 18px 'Segoe UI', sans-serif";
+  ctx.fillText("BenchSuite Viewer — Comparaison de courbes", pad, pad);
+  ctx.fillStyle = mu;
+  ctx.font = "400 12px 'Segoe UI', sans-serif";
+  ctx.fillText(`${{vis.length}} courbe(s) · Axe X : ${{COMPARE_OPT.xMode === "percent" ? "Durée (%)" : "Temps (s)"}}`, pad, pad + 24);
+
+  let lx = pad;
+  let ly = pad + 48;
+  ctx.font = "600 12px 'Segoe UI', sans-serif";
+  vis.forEach(c => {{
+    const txt = `${{c.label}}${{c.unit ? " (" + c.unit + ")" : ""}}`;
+    const itemW = 30 + ctx.measureText(txt).width + 18;
+    if (lx > pad && lx + itemW > out.width - pad) {{
+      lx = pad;
+      ly += rowH;
+    }}
+    ctx.fillStyle = c.color;
+    ctx.fillRect(lx, ly + 6, 20, 3);
+    ctx.fillStyle = fg;
+    ctx.fillText(txt, lx + 26, ly);
+    lx += itemW;
+  }});
+  ctx.drawImage(canvas, pad, Math.max(headH, ly + rowH + 6));
+
+  out.toBlob(blob => {{
+    if (!blob) return;
+    const dl = () => {{
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "benchsuite_comparaison.png";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {{ URL.revokeObjectURL(a.href); a.remove(); }}, 0);
+    }};
+    if (downloadFlag || !(navigator.clipboard && window.ClipboardItem)) {{
+      dl();
+      return;
+    }}
+    navigator.clipboard.write([new ClipboardItem({{ "image/png": blob }})]).then(
+      () => showCompareToast("Graphique copié dans le presse-papiers !"),
+      () => dl()
+    );
+  }}, "image/png");
+}}
+
+function _downloadCsvText(filename, csvText) {{
+  const blob = new Blob(["\\ufeff" + csvText], {{ type: "text/csv;charset=utf-8" }});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {{ URL.revokeObjectURL(a.href); a.remove(); }}, 0);
+}}
+
+function _csvCell(v) {{
+  const s = String(v ?? "");
+  return /[;"\\r\\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}}
+
+function exportCompareSummaryCsv() {{
+  const rows = _computeCompareSummaryRows();
+  if (!rows.length) return;
+  const header = ["Courbe", "Source", "Test", "Axe", "Unité", "Points", "Durée (s)", "Min", "Moy", "Max", "Dernier", "Verdict", "Matériel"];
+  const lines = [header.map(_csvCell).join(";")];
+  rows.forEach(r => {{
+    lines.push([r.label, r.source, r.test, r.axis, r.unit, r.points, r.duration_s, r.min, r.avg, r.max, r.last, r.verdict, r.hwAlerts].map(_csvCell).join(";"));
+  }});
+  _downloadCsvText("benchsuite_comparaison_synthese.csv", lines.join("\\r\\n"));
+}}
+
+function exportCompareCsv() {{
+  const active = COMPARE_CURVES.filter(c => !c.hidden);
+  if (!active.length) return;
+  const seriesPts = active.map(c => {{
+    const res = _resolveCurveSeries(c);
+    const pts = res ? _buildPointsForCurve(res.curve, COMPARE_OPT.xMode) : [];
+    return {{ curve: c, pts }};
+  }});
+  const maxRows = Math.max(...seriesPts.map(s => s.pts.length), 0);
+  const xHdr = COMPARE_OPT.xMode === "percent" ? "x_pct" : "t_s";
+  const header = [];
+  seriesPts.forEach(s => {{
+    header.push(`${{s.curve.label}} [${{xHdr}}]`);
+    header.push(`${{s.curve.label}}${{s.curve.unit ? " (" + s.curve.unit + ")" : ""}}`);
+  }});
+  const lines = [header.map(_csvCell).join(";")];
+  for (let i = 0; i < maxRows; i++) {{
+    const row = [];
+    seriesPts.forEach(s => {{
+      const p = s.pts[i];
+      row.push(p ? p.x.toFixed(3) : "");
+      row.push(p ? p.y : "");
+    }});
+    lines.push(row.map(_csvCell).join(";"));
+  }}
+  _downloadCsvText("benchsuite_comparaison_courbes.csv", lines.join("\\r\\n"));
 }}
 
 async function previewFile(relPath) {{

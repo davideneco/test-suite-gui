@@ -413,6 +413,125 @@ class TestWindowsViewerDBAndServer(unittest.TestCase):
                 chk = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True)
                 self.assertEqual(chk.returncode, 0, msg=chk.stderr)
 
+    def test_comparator_ui_and_js_series_extraction(self):
+        """Vérifie l'onglet Comparateur et exécute en Node.js l'extraction et la synthèse de courbes multi-fichiers."""
+        import shutil
+        import subprocess
+        from windows_viewer.benchsuite_viewer import build_viewer_html
+
+        page = build_viewer_html()
+        for token in (
+            'id="tabCompareBtn"',
+            'id="view-compare"',
+            'id="cmpFileInput"',
+            'id="compareCanvas"',
+            "extractPayloadTests",
+            "addCompareSourceFromPayload",
+            "exportComparePng",
+            "exportCompareCsv",
+            "exportCompareSummaryCsv",
+        ):
+            self.assertIn(token, page)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node indisponible pour le test fonctionnel JS")
+
+        js_block = page.split("<script>\nlet STATE =", 1)[1].rsplit("</script>", 1)[0]
+        # Neutraliser l'appel final loadOverview() et fournir un stub DOM minimal pour exécuter la logique pure
+        js_core = js_block.replace("\nloadOverview();", "\n")
+        harness = f"""
+const _noop = () => ({{
+  classList: {{ toggle() {{}}, add() {{}}, remove() {{}} }},
+  addEventListener() {{}},
+  querySelectorAll() {{ return []; }},
+  style: {{}},
+  options: [],
+  value: "",
+  innerHTML: "",
+  textContent: "",
+}});
+global.document = {{
+  body: {{ classList: {{ toggle() {{ return false; }}, contains() {{ return false; }} }} }},
+  getElementById: () => _noop(),
+  querySelectorAll: () => [],
+}};
+global.localStorage = {{ getItem: () => null, setItem: () => {{}} }};
+global.window = {{}};
+global.fetch = async () => ({{ ok: false }});
+
+let STATE ={js_core}
+
+const p1 = {{
+  exported_at: "2026-12-01T10:00:00",
+  system: {{ name: "SRV-A" }},
+  verdict: {{ status: "A_VERIFIER", label: "À vérifier" }},
+  telemetry_summary: {{ gpus: [{{ gpu_index: 0, throttle_detected: true }}] }},
+  sequence_series: {{
+    t: [0, 10, 20],
+    channels: [{{ key: "cpu_temp", label: "CPU0 Temp", unit: "°C", v: [40, 60, 80] }}]
+  }},
+  results: [{{
+    name: "GPU burn",
+    category: "gpu",
+    status: "ok",
+    duration_s: 20,
+    metrics: {{
+      series_labels: {{ gpu0_temp: "GPU0 — Cœur custom" }},
+      series: {{ t: [0, 10, 20], gpu0_temp: [50, 70, 90], gpu0_power: [150, 300, 450] }}
+    }}
+  }}]
+}};
+const p2 = {{
+  exported_at: "2026-12-02T11:00:00",
+  system: {{ name: "SRV-B" }},
+  verdict: {{ status: "NON_CONFORME", label: "Non conforme" }},
+  results: [{{
+    name: "Stress CPU",
+    category: "cpu",
+    status: "error",
+    duration_s: 40,
+    metrics: {{
+      hardware_events: [{{ severity: "critical", line: "MCE" }}],
+      series_t: [0, 20, 40],
+      series_temp: [45, 65, 85]
+    }}
+  }}]
+}};
+
+const s1 = addCompareSourceFromPayload(p1, {{ id: 1, system_name: "SRV-A" }}, "Machine A");
+const s2 = addCompareSourceFromPayload(p2, {{ id: 2, system_name: "SRV-B" }}, "Machine B");
+if (!s1 || !s2) throw new Error("Sources non créées");
+if (s1.tests.length !== 2) throw new Error("Attendu 2 tests (seq + res) pour p1, reçu " + s1.tests.length);
+if (s2.tests.length !== 1) throw new Error("Attendu 1 test legacy pour p2, reçu " + s2.tests.length);
+
+toggleCompareCurve(s1.uid, "res:0", "series.gpu0_temp", true);
+toggleCompareCurve(s1.uid, "res:0", "series.gpu0_power", true);
+toggleCompareCurve(s2.uid, "res:0", "series_temp", true);
+
+if (COMPARE_CURVES.length !== 3) throw new Error("Attendu 3 courbes actives");
+if (COMPARE_CURVES[0].axis !== "y") throw new Error("Courbe °C doit aller sur Y1");
+if (COMPARE_CURVES[1].axis !== "y1") throw new Error("Courbe W (unité différente) doit aller sur Y2");
+if (COMPARE_CURVES[2].axis !== "y") throw new Error("Deuxième courbe °C doit rester sur Y1");
+if (!COMPARE_CURVES[0].label.includes("GPU0 — Cœur custom")) throw new Error("series_labels non respecté: " + COMPARE_CURVES[0].label);
+
+COMPARE_OPT.xMode = "percent";
+const pctPts = _buildPointsForCurve(s2.tests[0].curves[0], "percent");
+if (pctPts[0].x !== 0 || pctPts[2].x !== 100) throw new Error("Normalisation % invalide");
+
+const sumRows = _computeCompareSummaryRows();
+if (sumRows[0].max !== "90.00" || sumRows[0].avg !== "70.00") throw new Error("Stats invalides: " + JSON.stringify(sumRows[0]));
+if (!sumRows[0].hwAlerts.includes("Throttling")) throw new Error("Alerte throttling manquante");
+if (!sumRows[2].hwAlerts.includes("1 panne")) throw new Error("Alerte panne manquante");
+console.log("COMPARATOR_JS_OK");
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            js_file = Path(tmp) / "comparator_test.js"
+            js_file.write_text(harness, encoding="utf-8")
+            res = subprocess.run([node, str(js_file)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, msg=f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+            self.assertIn("COMPARATOR_JS_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
