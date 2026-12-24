@@ -2,6 +2,21 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.49 — viewer Windows : base SQLite relationnelle v2, vues SQL, FTS5 &amp; Explorateur SQL :</b> "
+    "(1) <b>Schéma SQLite v2 enrichi (<tt>windows_viewer/benchsuite_viewer.py</tt>) :</b> "
+    "migration automatique sans perte depuis la v1 (relecture des rapports déjà indexés pour le remplissage complet), "
+    "mode journal <tt>WAL</tt> + <tt>busy_timeout</tt> et nouveaux index. Ajout de 3 tables relationnelles "
+    "(<tt>gpu_telemetry</tt>, <tt>sensors_summary</tt>, <tt>alerts</tt> en <tt>ON DELETE CASCADE</tt>) "
+    "et de 4 vues SQL prêtes à l’emploi (<tt>v_reports_health</tt>, <tt>v_gpu_thermal</tt>, "
+    "<tt>v_top_alerts</tt>, <tt>v_sensors_overview</tt>). "
+    "(2) <b>Recherche plein texte FTS5 :</b> table virtuelle <tt>reports_fts</tt> "
+    "(<tt>unicode61 remove_diacritics 2</tt>) avec repli automatique en recherche par sous-chaîne si FTS5 est absent "
+    "ou pour les fragments internes (ex. <tt>MB-42</tt>). "
+    "(3) <b>Onglet 🗄 Explorateur SQL (lecture seule stricte) :</b> console SQL intégrée au viewer "
+    "(connexion URI <tt>?mode=ro</tt>, <tt>PRAGMA query_only</tt>, <tt>set_authorizer</tt> bloquant toute écriture "
+    "tout en autorisant la lecture FTS5, délai max 3 s, plafond de lignes), 7 requêtes R&amp;D rapides, "
+    "volet schéma interactif, raccourci <tt>Ctrl+Entrée</tt> et export CSV/JSON "
+    "(<tt>/api/sql_schema</tt>, <tt>/api/sql</tt>, <tt>/api/sql_export</tt>). Zéro dépendance externe sur Windows.",
     "<b>Version 1.0.48 — finalisation du périmètre R&amp;D unitaire (sans déploiement réseau/xCAT) :</b> "
     "(1) <b>CLI (<tt>cli.py</tt>) :</b> <tt>build_meta</tt> détecte désormais automatiquement carte mère et séries "
     "châssis/CM (<tt>DMI → dmidecode → IPMI FRU</tt>) et ajoute les options <tt>--board-product</tt>, "

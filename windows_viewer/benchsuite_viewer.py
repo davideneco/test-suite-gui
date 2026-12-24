@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VIEWER_VERSION = "1.0.48"
-DB_SCHEMA_VERSION = 1
+VIEWER_VERSION = "1.0.49"
+DB_SCHEMA_VERSION = 2
 IGNORED_FILES = {"benchsuite.db", "benchsuite.db-wal", "benchsuite.db-shm", "benchsuite.db-journal"}
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
 
@@ -246,6 +246,184 @@ def _extract_gpu_metrics(data: dict) -> Dict[str, Any]:
     }
 
 
+def _to_float_opt(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return round(f, 2) if f == f else None
+    if isinstance(val, str):
+        m = re.search(r"-?\d+(?:[.,]\d+)?", val.strip())
+        if m:
+            try:
+                return round(float(m.group(0).replace(",", ".")), 2)
+            except ValueError:
+                return None
+    return None
+
+
+def _extract_gpu_rows_for_db(data: dict) -> List[Dict[str, Any]]:
+    """Extrait une ligne par GPU pour la table relationnelle `gpu_telemetry`."""
+    rows: List[Dict[str, Any]] = []
+    seen_idx = set()
+    tel_gpus = ((data.get("telemetry_summary") or {}).get("gpus") or [])
+    if isinstance(tel_gpus, list):
+        for pos, g in enumerate(tel_gpus):
+            if not isinstance(g, dict):
+                continue
+            try:
+                gi = int(g.get("gpu_index", pos))
+            except (TypeError, ValueError):
+                gi = pos
+            seen_idx.add(gi)
+            rows.append({
+                "gpu_index": gi,
+                "label": str(g.get("label") or f"GPU {gi}"),
+                "temp_core_max_c": _to_float_opt(g.get("temp_core_max_c")),
+                "temp_core_moy_c": _to_float_opt(g.get("temp_core_moy_c")),
+                "temp_hotspot_max_c": _to_float_opt(g.get("temp_hotspot_max_c")),
+                "temp_hotspot_moy_c": _to_float_opt(g.get("temp_hotspot_moy_c")),
+                "temp_vram_max_c": _to_float_opt(g.get("temp_vram_max_c")),
+                "delta_hotspot_moy_c": _to_float_opt(g.get("delta_hotspot_moy_c")),
+                "delta_hotspot_p95_c": _to_float_opt(g.get("delta_hotspot_p95_c")),
+                "delta_status": str(g.get("delta_hotspot_status") or g.get("delta_status") or ""),
+                "power_moy_w": _to_float_opt(g.get("power_moy_w")),
+                "power_max_w": _to_float_opt(g.get("power_max_w")),
+                "freq_min_mhz": _to_float_opt(g.get("freq_min_mhz")),
+                "freq_max_mhz": _to_float_opt(g.get("freq_max_mhz")),
+                "throttle_detected": 1 if (g.get("throttle_detected") or (_to_float_opt(g.get("throttle_samples")) or 0) > 0) else 0,
+                "throttle_samples": int(_to_float_opt(g.get("throttle_samples")) or 0),
+            })
+
+    # Repli : compléter depuis les métriques scalaires gpu{i}_* si telemetry_summary est absent
+    by_idx: Dict[int, Dict[str, Any]] = {}
+    for r in data.get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        m = r.get("metrics") or {}
+        if not isinstance(m, dict):
+            continue
+        for k, v in m.items():
+            fv = _to_float_opt(v)
+            if fv is None:
+                continue
+            mg = re.match(r"^gpu(\d+)_(.+)$", str(k).lower())
+            if not mg:
+                continue
+            gi, sub = int(mg.group(1)), mg.group(2)
+            if gi in seen_idx:
+                continue
+            d = by_idx.setdefault(gi, {
+                "gpu_index": gi, "label": f"GPU {gi}",
+                "temp_core_max_c": None, "temp_core_moy_c": None,
+                "temp_hotspot_max_c": None, "temp_hotspot_moy_c": None,
+                "temp_vram_max_c": None, "delta_hotspot_moy_c": None,
+                "delta_hotspot_p95_c": None, "delta_status": "",
+                "power_moy_w": None, "power_max_w": None,
+                "freq_min_mhz": None, "freq_max_mhz": None,
+                "throttle_detected": 0, "throttle_samples": 0,
+            })
+            if "hotspot" in sub and "max" in sub:
+                if d["temp_hotspot_max_c"] is None or fv > d["temp_hotspot_max_c"]:
+                    d["temp_hotspot_max_c"] = fv
+            elif ("vram" in sub or "mem_temp" in sub) and "max" in sub:
+                if d["temp_vram_max_c"] is None or fv > d["temp_vram_max_c"]:
+                    d["temp_vram_max_c"] = fv
+            elif ("temp_core" in sub or "temp_max" in sub) and "limit" not in sub:
+                if d["temp_core_max_c"] is None or fv > d["temp_core_max_c"]:
+                    d["temp_core_max_c"] = fv
+            elif "power_moy" in sub or "power_avg" in sub:
+                if d["power_moy_w"] is None or fv > d["power_moy_w"]:
+                    d["power_moy_w"] = fv
+            elif "power_max" in sub:
+                if d["power_max_w"] is None or fv > d["power_max_w"]:
+                    d["power_max_w"] = fv
+            elif "throttle_samples" in sub and fv > 0:
+                d["throttle_detected"] = 1
+                d["throttle_samples"] = max(d["throttle_samples"], int(fv))
+    rows.extend(by_idx[i] for i in sorted(by_idx))
+    rows.sort(key=lambda x: x["gpu_index"])
+    return rows
+
+
+def _extract_sensors_for_db(data: dict) -> List[Dict[str, Any]]:
+    """Extrait les résumés de capteurs CPU/stockage/puissance pour la table `sensors_summary`."""
+    agg: Dict[str, Dict[str, Any]] = {}
+
+    def _rec(key: str, label: str, cat: str, unit: str, val_max: Optional[float], val_avg: Optional[float] = None) -> None:
+        if val_max is None and val_avg is None:
+            return
+        cur = agg.get(key)
+        if not cur:
+            agg[key] = {
+                "sensor_key": key, "sensor_label": label, "category": cat,
+                "value_max": val_max, "value_avg": val_avg, "unit": unit,
+            }
+            return
+        if val_max is not None and (cur["value_max"] is None or val_max > cur["value_max"]):
+            cur["value_max"] = val_max
+        if val_avg is not None and (cur["value_avg"] is None or val_avg > cur["value_avg"]):
+            cur["value_avg"] = val_avg
+
+    for r in data.get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        m = r.get("metrics") or {}
+        if not isinstance(m, dict):
+            continue
+        cat_l = str(r.get("category") or "").lower()
+        ser = m.get("series") if isinstance(m.get("series"), dict) else {}
+        for rk, arr in ser.items():
+            if not isinstance(arr, list) or not arr:
+                continue
+            vals = [fv for fv in (_to_float_opt(x) for x in arr) if fv is not None]
+            if not vals:
+                continue
+            mx, avg = round(max(vals), 2), round(sum(vals) / len(vals), 2)
+            k = str(rk).lower().strip()
+            mc = re.match(r"^cpu(\d+).*temp", k)
+            if mc:
+                i = mc.group(1)
+                _rec(f"cpu{i}_temp", f"CPU{i}", "cpu_temp", "°C", mx, avg)
+                continue
+            if ("cpu_temp" in k or "package_temp" in k or "tctl" in k or "tdie" in k) and "limit" not in k:
+                _rec("cpu_temp", "CPU", "cpu_temp", "°C", mx, avg)
+                continue
+            if ("cpu" in k and ("power" in k or "watt" in k)) or k == "rapl_power_w":
+                _rec("cpu_power", "Puissance CPU", "power", "W", mx, avg)
+                continue
+            ms = re.match(r"^(ssd|hdd)(\d+).*temp", k)
+            if ms:
+                _rec(f"{ms.group(1)}{ms.group(2)}_temp", f"{ms.group(1).upper()} {ms.group(2)}", "storage_temp", "°C", mx, avg)
+                continue
+            if ("disk" in k or "nvme" in k or "drive" in k) and "temp" in k and "limit" not in k:
+                _rec("disk_temp_max", "Stockage (max)", "storage_temp", "°C", mx, avg)
+
+        for mk, mv in m.items():
+            if mk == "series":
+                continue
+            fv = _to_float_opt(mv)
+            if fv is None:
+                continue
+            kl = str(mk).lower()
+            mc = re.match(r"^cpu(\d+)_temp(?:_max)?(?:_c)?$", kl)
+            if mc:
+                _rec(f"cpu{mc.group(1)}_temp", f"CPU{mc.group(1)}", "cpu_temp", "°C", fv)
+            elif kl in ("cpu_temp_max_c", "cpu_temp_max", "package_temp_max_c"):
+                _rec("cpu_temp", "CPU", "cpu_temp", "°C", fv)
+            elif kl in ("disk_temp_max_c", "ssd_temp_max_c", "hdd_temp_max_c"):
+                _rec("disk_temp_max", "Stockage (max)", "storage_temp", "°C", fv)
+            elif kl in ("cpu_power_moy_w", "cpu_power_avg_w", "power_moy_w"):
+                _rec("cpu_power", "Puissance CPU", "power", "W", None, fv)
+            elif kl == "temp_max_c":
+                if "cpu" in cat_l:
+                    _rec("cpu_temp", "CPU", "cpu_temp", "°C", fv)
+                elif any(x in cat_l for x in ("stockage", "storage", "ssd", "hdd", "nvme")):
+                    _rec("disk_temp_max", "Stockage (max)", "storage_temp", "°C", fv)
+
+    return [agg[k] for k in sorted(agg)]
+
+
 def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_bytes: Optional[bytes] = None) -> Optional[Dict[str, Any]]:
     """Parse un rapport JSON BenchSuite (ou payload extrait d'un HTML) et extrait les champs SQLite."""
     src_bytes = payload_bytes if payload_bytes is not None else raw_bytes
@@ -271,10 +449,34 @@ def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_by
     pcie_anomalies = 0
     inv_diffs = 0
     alerts = []
+    alerts_rows: List[Dict[str, str]] = []
+
+    def _add_alert_row(bench_name: str, severity: str, category: str, title: str, description: str, device: str = "") -> None:
+        sev = str(severity or "warn").lower()
+        if sev in ("error", "critical", "crit", "fail", "fatal"):
+            sev = "critical"
+        elif sev in ("warning", "warn"):
+            sev = "warn"
+        else:
+            sev = "info"
+        alerts_rows.append({
+            "bench_name": str(bench_name or ""),
+            "severity": sev,
+            "category": str(category or ""),
+            "title": str(title or ""),
+            "description": str(description or ""),
+            "device": str(device or ""),
+        })
 
     for r in verdict.get("rules") or []:
         if isinstance(r, dict) and r.get("level") in ("fail", "warn"):
             alerts.append({"source": "verdict", "level": r.get("level"), "label": r.get("label", ""), "detail": r.get("detail", "")})
+            _add_alert_row("", r.get("level", "warn"), "verdict", r.get("label", ""), r.get("detail", ""))
+
+    for da in data.get("diagnostic_alerts") or []:
+        if isinstance(da, dict):
+            devs = ", ".join(str(x) for x in (da.get("devices") or []) if x)
+            _add_alert_row("", da.get("type", "warn"), da.get("category", "diagnostic"), da.get("title", ""), da.get("desc", ""), devs)
 
     camp = data.get("inventory_campaign")
     if isinstance(camp, dict):
@@ -284,27 +486,56 @@ def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_by
         for fnd in findings:
             if isinstance(fnd, dict):
                 alerts.append({"source": "inventaire", "level": fnd.get("level", "warn"), "label": fnd.get("label", ""), "detail": fnd.get("detail", "")})
+                _add_alert_row("", fnd.get("level", "warn"), "inventaire", fnd.get("label", ""), fnd.get("detail", ""))
 
     benches = []
     for r in results:
+        rname = str(r.get("name") or "")
         m = r.get("metrics") or {}
-        evs = m.get("hardware_events") if isinstance(m.get("hardware_events"), list) else []
-        r_crit = sum(1 for e in evs if isinstance(e, dict) and e.get("severity") == "critical")
-        r_warn = sum(1 for e in evs if isinstance(e, dict) and e.get("severity") != "critical")
+        if not isinstance(m, dict):
+            m = {}
+        evs = []
+        for ek in ("hardware_events", "fault_events"):
+            if isinstance(m.get(ek), list):
+                evs.extend(e for e in m[ek] if isinstance(e, dict))
+        r_crit = sum(1 for e in evs if str(e.get("severity") or e.get("level") or "critical").lower() in ("critical", "crit", "fail", "error", "fatal"))
+        r_warn = len(evs) - r_crit
         crit_faults += r_crit
         warn_faults += r_warn
+        for e in evs:
+            _add_alert_row(
+                rname,
+                str(e.get("severity") or e.get("level") or "critical"),
+                str(e.get("category") or e.get("type") or "hardware"),
+                str(e.get("category") or e.get("type") or "Événement matériel"),
+                str(e.get("line") or e.get("message") or e.get("detail") or ""),
+                str(e.get("device") or ""),
+            )
 
         pl = m.get("pcie_links") if isinstance(m.get("pcie_links"), dict) else {}
         for dev in pl.get("periphériques") or pl.get("peripheriques") or []:
             if isinstance(dev, dict) and dev.get("anomalies"):
                 pcie_anomalies += len(dev["anomalies"])
+                for an in dev["anomalies"]:
+                    if isinstance(an, dict):
+                        _add_alert_row(
+                            rname,
+                            str(an.get("level") or "warn"),
+                            "pcie",
+                            str(an.get("label") or an.get("code") or "Anomalie PCIe"),
+                            str(dev.get("nom") or ""),
+                            str(dev.get("bus") or ""),
+                        )
 
         idiff = m.get("inventory_diff") if isinstance(m.get("inventory_diff"), dict) else {}
         if idiff:
             inv_diffs += len(idiff.get("findings") or []) + len(idiff.get("sel_new") or [])
+            for fnd in idiff.get("findings") or []:
+                if isinstance(fnd, dict):
+                    _add_alert_row(rname, str(fnd.get("level") or "warn"), "inventaire", str(fnd.get("label") or ""), str(fnd.get("detail") or ""))
 
         benches.append({
-            "bench_name": str(r.get("name") or ""),
+            "bench_name": rname,
             "category": str(r.get("category") or ""),
             "status": str(r.get("status") or ""),
             "score": float(r["score"]) if isinstance(r.get("score"), (int, float)) else None,
@@ -312,11 +543,13 @@ def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_by
             "duration_s": float(r["duration_s"]) if isinstance(r.get("duration_s"), (int, float)) else None,
             "timestamp": str(r.get("timestamp") or ""),
             "notes": str(r.get("notes") or ""),
-            "command": str(m.get("command") or ""),
+            "command": str(r.get("command") or m.get("command") or ""),
             "fault_count": r_crit + r_warn,
         })
 
     gpu_info = _extract_gpu_metrics(data)
+    gpu_rows = _extract_gpu_rows_for_db(data)
+    sensor_rows = _extract_sensors_for_db(data)
     incomplete_list = snap.get("sections_incompletes") or []
     st = path.stat()
 
@@ -325,6 +558,11 @@ def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_by
         ram_gb = round(float(ram_val), 1) if ram_val is not None else None
     except (TypeError, ValueError):
         ram_gb = None
+
+    alerts_text = " ".join(
+        " ".join(x for x in (a["category"], a["title"], a["description"], a["device"]) if x)
+        for a in alerts_rows[:60]
+    )
 
     return {
         "rel_path": _norm_rel(path, root),
@@ -368,7 +606,11 @@ def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_by
         "inventory_diffs_count": inv_diffs,
         "incomplete_sections_count": len(incomplete_list) if isinstance(incomplete_list, list) else 0,
         "alerts_summary": json.dumps(alerts[:30], ensure_ascii=False),
+        "alerts_text": alerts_text,
         "benchmarks": benches,
+        "gpu_telemetry": gpu_rows,
+        "sensors_summary": sensor_rows,
+        "alerts_rows": alerts_rows,
     }
 
 
@@ -388,12 +630,15 @@ def _dmesg_error_count(path: Path) -> int:
 
 
 class BenchSuiteDB:
-    """Gestion de la base SQLite locale `benchsuite.db` (indexation incrémentale)."""
+    """Gestion de la base SQLite relationnelle locale `benchsuite.db` (schéma v2, vues SQL, FTS5, indexation incrémentale)."""
 
     def __init__(self, root_dir: Path, db_path: Optional[Path] = None):
         self.root_dir = root_dir.resolve()
         self.db_path = (db_path or (self.root_dir / "benchsuite.db")).resolve()
         self._lock = threading.Lock()
+        self._has_fts5 = False
+        self._needs_v2_backfill = False
+        self._journal_mode = "delete"
         self._init_schema()
 
     @contextlib.contextmanager
@@ -401,6 +646,7 @@ class BenchSuiteDB:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 30000;")
         try:
             with conn:
                 yield conn
@@ -410,12 +656,23 @@ class BenchSuiteDB:
     def _init_schema(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock, self._connect() as conn:
+            try:
+                mode_row = conn.execute("PRAGMA journal_mode = WAL;").fetchone()
+                self._journal_mode = str(mode_row[0]).lower() if mode_row else "delete"
+                conn.execute("PRAGMA synchronous = NORMAL;")
+            except sqlite3.Error:
+                self._journal_mode = "delete"
+
+            conn.execute("CREATE TABLE IF NOT EXISTS meta_db (key TEXT PRIMARY KEY, value TEXT)")
+            prev_row = conn.execute("SELECT value FROM meta_db WHERE key = 'schema_version'").fetchone()
+            try:
+                prev_ver = int(prev_row["value"]) if prev_row and prev_row["value"] is not None else 0
+            except (TypeError, ValueError):
+                prev_ver = 0
+            self._needs_v2_backfill = (prev_ver < DB_SCHEMA_VERSION)
+
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS meta_db (
-                    key TEXT PRIMARY KEY,
-                    value TEXT
-                );
                 CREATE TABLE IF NOT EXISTS reports (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     rel_path TEXT UNIQUE NOT NULL,
@@ -478,6 +735,46 @@ class BenchSuiteDB:
                     command TEXT,
                     fault_count INTEGER DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS gpu_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+                    gpu_index INTEGER NOT NULL,
+                    label TEXT,
+                    temp_core_max_c REAL,
+                    temp_core_moy_c REAL,
+                    temp_hotspot_max_c REAL,
+                    temp_hotspot_moy_c REAL,
+                    temp_vram_max_c REAL,
+                    delta_hotspot_moy_c REAL,
+                    delta_hotspot_p95_c REAL,
+                    delta_status TEXT,
+                    power_moy_w REAL,
+                    power_max_w REAL,
+                    freq_min_mhz REAL,
+                    freq_max_mhz REAL,
+                    throttle_detected INTEGER DEFAULT 0,
+                    throttle_samples INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS sensors_summary (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+                    sensor_key TEXT NOT NULL,
+                    sensor_label TEXT,
+                    category TEXT,
+                    value_max REAL,
+                    value_avg REAL,
+                    unit TEXT
+                );
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+                    bench_name TEXT,
+                    severity TEXT NOT NULL,
+                    category TEXT,
+                    title TEXT,
+                    description TEXT,
+                    device TEXT
+                );
                 CREATE TABLE IF NOT EXISTS files (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     rel_path TEXT UNIQUE NOT NULL,
@@ -490,22 +787,166 @@ class BenchSuiteDB:
                     report_id INTEGER REFERENCES reports(id) ON DELETE SET NULL,
                     dmesg_error_count INTEGER DEFAULT 0
                 );
-                CREATE INDEX IF NOT EXISTS idx_reports_verdict ON reports(verdict_status);
-                CREATE INDEX IF NOT EXISTS idx_reports_serial ON reports(serial);
-                CREATE INDEX IF NOT EXISTS idx_reports_client ON reports(client);
-                CREATE INDEX IF NOT EXISTS idx_reports_exported ON reports(exported_at);
-                CREATE INDEX IF NOT EXISTS idx_benchmarks_report ON benchmarks(report_id);
-                CREATE INDEX IF NOT EXISTS idx_files_kind ON files(kind);
-                CREATE INDEX IF NOT EXISTS idx_files_dir ON files(dir_rel_path);
                 """
             )
             existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(reports)")}
             for col in ("board_product", "chassis_serial", "board_serial", "chassis_cover", "hw_changes"):
                 if col not in existing_cols:
                     conn.execute(f"ALTER TABLE reports ADD COLUMN {col} TEXT")
+
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_reports_verdict ON reports(verdict_status);
+                CREATE INDEX IF NOT EXISTS idx_reports_serial ON reports(serial);
+                CREATE INDEX IF NOT EXISTS idx_reports_chassis_serial ON reports(chassis_serial);
+                CREATE INDEX IF NOT EXISTS idx_reports_board_serial ON reports(board_serial);
+                CREATE INDEX IF NOT EXISTS idx_reports_board_product ON reports(board_product);
+                CREATE INDEX IF NOT EXISTS idx_reports_client ON reports(client);
+                CREATE INDEX IF NOT EXISTS idx_reports_dir ON reports(dir_rel_path);
+                CREATE INDEX IF NOT EXISTS idx_reports_exported ON reports(exported_at);
+                CREATE INDEX IF NOT EXISTS idx_benchmarks_report ON benchmarks(report_id);
+                CREATE INDEX IF NOT EXISTS idx_gpu_report ON gpu_telemetry(report_id);
+                CREATE INDEX IF NOT EXISTS idx_gpu_hotspot ON gpu_telemetry(temp_hotspot_max_c);
+                CREATE INDEX IF NOT EXISTS idx_gpu_throttle ON gpu_telemetry(throttle_detected);
+                CREATE INDEX IF NOT EXISTS idx_sensors_report ON sensors_summary(report_id);
+                CREATE INDEX IF NOT EXISTS idx_sensors_key ON sensors_summary(sensor_key);
+                CREATE INDEX IF NOT EXISTS idx_alerts_report ON alerts(report_id);
+                CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity);
+                CREATE INDEX IF NOT EXISTS idx_alerts_category ON alerts(category);
+                CREATE INDEX IF NOT EXISTS idx_files_kind ON files(kind);
+                CREATE INDEX IF NOT EXISTS idx_files_dir ON files(dir_rel_path);
+
+                DROP VIEW IF EXISTS v_reports_health;
+                CREATE VIEW v_reports_health AS
+                SELECT
+                    r.id,
+                    r.exported_at,
+                    r.dir_rel_path,
+                    r.system_name,
+                    r.model,
+                    r.board_product,
+                    r.serial,
+                    r.chassis_serial,
+                    r.board_serial,
+                    r.client,
+                    r.operator,
+                    r.ambient_temp,
+                    r.fan_speed,
+                    r.chassis_cover,
+                    r.hw_changes,
+                    r.verdict_status,
+                    r.verdict_label,
+                    r.bench_count,
+                    r.ok_count,
+                    r.failed_count,
+                    r.critical_faults_count,
+                    r.warn_faults_count,
+                    r.gpu_count,
+                    r.gpu_temp_max_c,
+                    r.gpu_hotspot_max_c,
+                    r.throttle_detected,
+                    r.pcie_anomalies_count,
+                    r.inventory_diffs_count,
+                    (SELECT COUNT(*) FROM alerts a WHERE a.report_id = r.id) AS alerts_count,
+                    r.rel_path
+                FROM reports r;
+
+                DROP VIEW IF EXISTS v_gpu_thermal;
+                CREATE VIEW v_gpu_thermal AS
+                SELECT
+                    r.exported_at,
+                    r.system_name,
+                    r.model,
+                    r.client,
+                    r.ambient_temp,
+                    r.fan_speed,
+                    r.chassis_cover,
+                    r.hw_changes,
+                    g.gpu_index,
+                    g.label AS gpu_label,
+                    g.temp_core_max_c,
+                    g.temp_core_moy_c,
+                    g.temp_hotspot_max_c,
+                    g.temp_hotspot_moy_c,
+                    g.temp_vram_max_c,
+                    g.delta_hotspot_moy_c,
+                    g.delta_hotspot_p95_c,
+                    g.delta_status,
+                    g.power_moy_w,
+                    g.power_max_w,
+                    g.freq_min_mhz,
+                    g.freq_max_mhz,
+                    g.throttle_detected,
+                    g.throttle_samples,
+                    r.id AS report_id,
+                    r.dir_rel_path
+                FROM gpu_telemetry g
+                JOIN reports r ON r.id = g.report_id;
+
+                DROP VIEW IF EXISTS v_top_alerts;
+                CREATE VIEW v_top_alerts AS
+                SELECT
+                    r.exported_at,
+                    r.system_name,
+                    r.model,
+                    r.serial,
+                    r.verdict_status,
+                    a.bench_name,
+                    a.severity,
+                    a.category,
+                    a.title,
+                    a.description,
+                    a.device,
+                    r.id AS report_id,
+                    r.dir_rel_path
+                FROM alerts a
+                JOIN reports r ON r.id = a.report_id;
+
+                DROP VIEW IF EXISTS v_sensors_overview;
+                CREATE VIEW v_sensors_overview AS
+                SELECT
+                    r.exported_at,
+                    r.system_name,
+                    r.model,
+                    r.ambient_temp,
+                    r.fan_speed,
+                    r.chassis_cover,
+                    r.hw_changes,
+                    s.sensor_key,
+                    s.sensor_label,
+                    s.category,
+                    s.value_max,
+                    s.value_avg,
+                    s.unit,
+                    r.id AS report_id,
+                    r.dir_rel_path
+                FROM sensors_summary s
+                JOIN reports r ON r.id = s.report_id;
+                """
+            )
+
+            # Recherche plein texte FTS5 (repli automatique si la compilation SQLite locale n'a pas FTS5)
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS reports_fts USING fts5(
+                        report_id UNINDEXED,
+                        system_name, model, board_product, serial, chassis_serial, board_serial,
+                        client, order_no, operator, chassis_cover, hw_changes,
+                        cpu_model, verdict_label, alerts_text, dir_rel_path, rel_path,
+                        tokenize='unicode61 remove_diacritics 2'
+                    )
+                    """
+                )
+                self._has_fts5 = True
+            except sqlite3.OperationalError:
+                self._has_fts5 = False
+
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('schema_version', ?)", (str(DB_SCHEMA_VERSION),))
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('viewer_version', ?)", (VIEWER_VERSION,))
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('root_dir', ?)", (str(self.root_dir),))
+            conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('fts5_enabled', ?)", ("1" if self._has_fts5 else "0",))
+            conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('journal_mode', ?)", (self._journal_mode,))
 
     def scan(self) -> Dict[str, Any]:
         """Scanne récursivement `root_dir` et met à jour la BDD SQLite de façon incrémentale."""
@@ -609,7 +1050,73 @@ class BenchSuiteDB:
                             b["command"], b["fault_count"],
                         ),
                     )
+                conn.execute("DELETE FROM gpu_telemetry WHERE report_id = ?", (rid,))
+                for g in rec.get("gpu_telemetry") or []:
+                    conn.execute(
+                        """
+                        INSERT INTO gpu_telemetry (
+                            report_id, gpu_index, label, temp_core_max_c, temp_core_moy_c,
+                            temp_hotspot_max_c, temp_hotspot_moy_c, temp_vram_max_c,
+                            delta_hotspot_moy_c, delta_hotspot_p95_c, delta_status,
+                            power_moy_w, power_max_w, freq_min_mhz, freq_max_mhz,
+                            throttle_detected, throttle_samples
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rid, g["gpu_index"], g["label"], g["temp_core_max_c"], g["temp_core_moy_c"],
+                            g["temp_hotspot_max_c"], g["temp_hotspot_moy_c"], g["temp_vram_max_c"],
+                            g["delta_hotspot_moy_c"], g["delta_hotspot_p95_c"], g["delta_status"],
+                            g["power_moy_w"], g["power_max_w"], g["freq_min_mhz"], g["freq_max_mhz"],
+                            g["throttle_detected"], g["throttle_samples"],
+                        ),
+                    )
+                conn.execute("DELETE FROM sensors_summary WHERE report_id = ?", (rid,))
+                for sn in rec.get("sensors_summary") or []:
+                    conn.execute(
+                        """
+                        INSERT INTO sensors_summary (
+                            report_id, sensor_key, sensor_label, category, value_max, value_avg, unit
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rid, sn["sensor_key"], sn["sensor_label"], sn["category"],
+                            sn["value_max"], sn["value_avg"], sn["unit"],
+                        ),
+                    )
+                conn.execute("DELETE FROM alerts WHERE report_id = ?", (rid,))
+                for al in rec.get("alerts_rows") or []:
+                    conn.execute(
+                        """
+                        INSERT INTO alerts (
+                            report_id, bench_name, severity, category, title, description, device
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rid, al["bench_name"], al["severity"], al["category"],
+                            al["title"], al["description"], al["device"],
+                        ),
+                    )
+                if self._has_fts5:
+                    conn.execute("DELETE FROM reports_fts WHERE report_id = ?", (rid,))
+                    conn.execute(
+                        """
+                        INSERT INTO reports_fts (
+                            report_id, system_name, model, board_product, serial, chassis_serial, board_serial,
+                            client, order_no, operator, chassis_cover, hw_changes,
+                            cpu_model, verdict_label, alerts_text, dir_rel_path, rel_path
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rid, rec.get("system_name", ""), rec.get("model", ""), rec.get("board_product", ""),
+                            rec.get("serial", ""), rec.get("chassis_serial", ""), rec.get("board_serial", ""),
+                            rec.get("client", ""), rec.get("order_no", ""), rec.get("operator", ""),
+                            rec.get("chassis_cover", ""), rec.get("hw_changes", ""),
+                            rec.get("cpu_model", ""), rec.get("verdict_label", ""), rec.get("alerts_text", ""),
+                            rec.get("dir_rel_path", ""), rec.get("rel_path", ""),
+                        ),
+                    )
 
+            force_backfill = self._needs_v2_backfill
             for p in discovered_files:
                 try:
                     st = p.stat()
@@ -626,18 +1133,20 @@ class BenchSuiteDB:
                 same_rep = bool(rep_cached and rep_cached[1] == st.st_size and abs(rep_cached[2] - st.st_mtime) < 1e-6)
 
                 if ext == ".json":
-                    if same_file and (same_rep or file_cached[3] != "report_json"):
+                    if (not force_backfill) and same_file and (same_rep or file_cached[3] != "report_json"):
                         if file_cached and file_cached[3] == "report_json":
                             json_report_stems.add((dir_rel, p.stem))
                         continue
                 elif ext in (".html", ".htm"):
                     has_json_sib = (dir_rel, p.stem) in json_report_stems
                     if has_json_sib and rep_cached:
+                        if self._has_fts5:
+                            conn.execute("DELETE FROM reports_fts WHERE report_id = ?", (rep_cached[0],))
                         conn.execute("DELETE FROM reports WHERE rel_path = ?", (rel,))
                         existing_reports.pop(rel, None)
                     sib_json_rel = f"{p.stem}.json" if dir_rel == "." else f"{dir_rel}/{p.stem}.json"
                     sib_was_rep_and_removed = (not has_json_sib) and (sib_json_rel in existing_reports)
-                    if same_file and not sib_was_rep_and_removed and (has_json_sib or same_rep or not rep_cached):
+                    if (not force_backfill) and same_file and not sib_was_rep_and_removed and (has_json_sib or same_rep or not rep_cached):
                         continue
                 elif same_file:
                     continue
@@ -691,6 +1200,8 @@ class BenchSuiteDB:
             removed_reports = 0
             for rel in list(existing_reports):
                 if rel not in seen_rels:
+                    if self._has_fts5:
+                        conn.execute("DELETE FROM reports_fts WHERE report_id = ?", (existing_reports[rel][0],))
                     conn.execute("DELETE FROM reports WHERE rel_path = ?", (rel,))
                     removed_reports += 1
             for rel in list(existing_files):
@@ -775,7 +1286,10 @@ class BenchSuiteDB:
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('last_scan', ?)", (now_iso,))
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('viewer_version', ?)", (VIEWER_VERSION,))
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('schema_version', ?)", (str(DB_SCHEMA_VERSION),))
+            conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('fts5_enabled', ?)", ("1" if self._has_fts5 else "0",))
+            conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('journal_mode', ?)", (self._journal_mode,))
 
+        self._needs_v2_backfill = False
         return {
             "last_scan": now_iso,
             "duration_ms": int((time.monotonic() - t0) * 1000),
@@ -783,6 +1297,9 @@ class BenchSuiteDB:
             "updated_files": updated_files,
             "removed_reports": removed_reports,
             "skipped_corrupt": skipped_corrupt,
+            "schema_version": DB_SCHEMA_VERSION,
+            "fts5_enabled": self._has_fts5,
+            "journal_mode": self._journal_mode,
         }
 
     @staticmethod
@@ -942,6 +1459,20 @@ class BenchSuiteDB:
         distinct_machines = len({r["machine_key"] for r in scoped_reports})
 
         ql = q.strip().lower()
+        fts_ids = None
+        if ql and self._has_fts5:
+            tokens = [t for t in re.findall(r"[\w-]+", ql) if t]
+            if tokens:
+                match_expr = " AND ".join('"' + t.replace('"', '""') + '"*' for t in tokens)
+                try:
+                    with self._lock, self._connect() as conn:
+                        fts_ids = {
+                            int(row["report_id"])
+                            for row in conn.execute("SELECT report_id FROM reports_fts WHERE reports_fts MATCH ?", (match_expr,))
+                        }
+                except sqlite3.Error:
+                    fts_ids = None
+
         filtered = []
         for r in scoped_reports:
             if verdict and r["verdict_status"] != verdict:
@@ -953,26 +1484,30 @@ class BenchSuiteDB:
             if anomaly == "hw" and not (r["pcie_anomalies_count"] or r["inventory_diffs_count"] or r["incomplete_sections_count"]):
                 continue
             if ql:
-                hay = " ".join([
-                    str(r.get("system_name") or ""),
-                    str(r.get("serial") or ""),
-                    str(r.get("chassis_serial") or ""),
-                    str(r.get("board_serial") or ""),
-                    str(r.get("model") or ""),
-                    str(r.get("board_product") or ""),
-                    str(r.get("client") or ""),
-                    str(r.get("order_no") or ""),
-                    str(r.get("operator") or ""),
-                    str(r.get("chassis_cover") or ""),
-                    str(r.get("hw_changes") or ""),
-                    str(r.get("cpu_model") or ""),
-                    str(r.get("verdict_label") or ""),
-                    str(r.get("alerts_summary") or ""),
-                    str(r.get("dir_rel_path") or ""),
-                    str(r.get("rel_path") or ""),
-                ]).lower()
-                if ql not in hay:
-                    continue
+                rid_i = int(r["id"])
+                if fts_ids is not None and rid_i in fts_ids:
+                    pass
+                else:
+                    hay = " ".join([
+                        str(r.get("system_name") or ""),
+                        str(r.get("serial") or ""),
+                        str(r.get("chassis_serial") or ""),
+                        str(r.get("board_serial") or ""),
+                        str(r.get("model") or ""),
+                        str(r.get("board_product") or ""),
+                        str(r.get("client") or ""),
+                        str(r.get("order_no") or ""),
+                        str(r.get("operator") or ""),
+                        str(r.get("chassis_cover") or ""),
+                        str(r.get("hw_changes") or ""),
+                        str(r.get("cpu_model") or ""),
+                        str(r.get("verdict_label") or ""),
+                        str(r.get("alerts_summary") or ""),
+                        str(r.get("dir_rel_path") or ""),
+                        str(r.get("rel_path") or ""),
+                    ]).lower()
+                    if ql not in hay:
+                        continue
             filtered.append(r)
 
         # Synthèse optionnelle par clé machine (conservée pour compatibilité /api/machine)
@@ -1100,13 +1635,16 @@ class BenchSuiteDB:
         }
 
     def get_report_detail(self, report_id: int) -> Optional[Dict[str, Any]]:
-        """Retourne le détail complet d'un rapport, ses benchmarks, le JSON brut et le dmesg."""
+        """Retourne le détail complet d'un rapport, ses benchmarks, télémétrie GPU, capteurs, alertes, JSON brut et dmesg."""
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
             if not row:
                 return None
             rep = dict(row)
             benches = [dict(b) for b in conn.execute("SELECT * FROM benchmarks WHERE report_id = ? ORDER BY id ASC", (report_id,))]
+            gpu_rows = [dict(g) for g in conn.execute("SELECT * FROM gpu_telemetry WHERE report_id = ? ORDER BY gpu_index ASC", (report_id,))]
+            sensor_rows = [dict(s) for s in conn.execute("SELECT * FROM sensors_summary WHERE report_id = ? ORDER BY category, sensor_key", (report_id,))]
+            alert_rows = [dict(a) for a in conn.execute("SELECT * FROM alerts WHERE report_id = ? ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, id ASC", (report_id,))]
             comp_files = [
                 dict(f) for f in conn.execute(
                     "SELECT * FROM files WHERE report_id = ? ORDER BY kind, file_name", (report_id,)
@@ -1137,10 +1675,161 @@ class BenchSuiteDB:
         return {
             "report": rep,
             "benchmarks": benches,
+            "gpu_telemetry": gpu_rows,
+            "sensors_summary": sensor_rows,
+            "alerts": alert_rows,
             "files": comp_files,
             "payload": json_data,
             "dmesg": dmesg_lines,
         }
+
+    def get_sql_schema(self) -> Dict[str, Any]:
+        """Liste les tables, vues SQL, leurs colonnes et leur nombre de lignes."""
+        objects: List[Dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT name, type FROM sqlite_master "
+                "WHERE type IN ('table', 'view') "
+                "AND name NOT LIKE 'sqlite_%' "
+                "AND name NOT LIKE 'reports_fts_%' "
+                "ORDER BY CASE type WHEN 'view' THEN 0 ELSE 1 END, name ASC"
+            ).fetchall()
+            for r in rows:
+                name = str(r["name"])
+                kind = str(r["type"])
+                cols = []
+                try:
+                    for ci in conn.execute(f'PRAGMA table_info("{name}")'):
+                        cols.append({"name": ci[1], "type": ci[2] or "", "pk": bool(ci[5])})
+                except sqlite3.Error:
+                    cols = []
+                count = None
+                try:
+                    count = int(conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])
+                except sqlite3.Error:
+                    count = None
+                objects.append({"name": name, "type": kind, "row_count": count, "columns": cols})
+        return {
+            "schema_version": DB_SCHEMA_VERSION,
+            "fts5_enabled": self._has_fts5,
+            "journal_mode": self._journal_mode,
+            "db_path": str(self.db_path),
+            "objects": objects,
+        }
+
+    @staticmethod
+    def _clean_sql_for_check(sql: str) -> str:
+        """Retire commentaires et chaînes SQL pour vérifier proprement qu'il n'y a qu'une seule instruction."""
+        out: List[str] = []
+        i, n = 0, len(sql)
+        while i < n:
+            ch = sql[i]
+            nxt = sql[i + 1] if i + 1 < n else ""
+            if ch == "-" and nxt == "-":
+                end = sql.find("\n", i + 2)
+                i = n if end == -1 else end + 1
+                out.append(" ")
+            elif ch == "/" and nxt == "*":
+                end = sql.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+                out.append(" ")
+            elif ch in ("'", '"', "`"):
+                quote = ch
+                i += 1
+                while i < n:
+                    if sql[i] == quote:
+                        if i + 1 < n and sql[i + 1] == quote:
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                out.append("''")
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out).strip()
+
+    def execute_readonly_sql(self, query: str, max_rows: int = 500, timeout_s: float = 3.0) -> Dict[str, Any]:
+        """Exécute une requête SQL strictement en lecture seule (SELECT / WITH / EXPLAIN)."""
+        raw_q = str(query or "").strip()
+        if not raw_q:
+            raise ValueError("Requête SQL vide.")
+        cleaned = self._clean_sql_for_check(raw_q)
+        if not cleaned:
+            raise ValueError("Requête SQL vide (commentaires uniquement).")
+        # Autoriser un unique point-virgule final, refuser plusieurs instructions chaînées
+        body = cleaned[:-1].strip() if cleaned.endswith(";") else cleaned
+        if ";" in body:
+            raise ValueError("Une seule instruction SQL par exécution est autorisée.")
+        first_tok = body.split(None, 1)[0].upper() if body else ""
+        if first_tok not in ("SELECT", "WITH", "EXPLAIN"):
+            raise ValueError("Mode lecture seule : seules les requêtes SELECT, WITH et EXPLAIN sont autorisées.")
+
+        limit = max(1, min(int(max_rows or 500), 2000))
+        uri = f"{self.db_path.as_uri()}?mode=ro"
+        t0 = time.monotonic()
+        deadline = t0 + max(0.5, float(timeout_s or 3.0))
+
+        allowed_actions = {
+            sqlite3.SQLITE_SELECT,
+            sqlite3.SQLITE_READ,
+            sqlite3.SQLITE_FUNCTION,
+        }
+        if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+            allowed_actions.add(sqlite3.SQLITE_RECURSIVE)
+
+        def _authorizer(action, _arg1, _arg2, _dbname, _source):
+            if action in allowed_actions:
+                return sqlite3.SQLITE_OK
+            # FTS5 interroge en interne PRAGMA data_version à la connexion de la table virtuelle
+            if action == sqlite3.SQLITE_PRAGMA and str(_arg1 or "").lower() == "data_version" and _arg2 is None:
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+
+        def _progress():
+            return 1 if time.monotonic() > deadline else 0
+
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            conn.execute("PRAGMA query_only = ON;")
+            conn.set_authorizer(_authorizer)
+            conn.set_progress_handler(_progress, 10000)
+            cur = conn.execute(raw_q)
+            cols = [d[0] for d in (cur.description or [])]
+            fetched = cur.fetchmany(limit + 1)
+            truncated = len(fetched) > limit
+            rows_raw = fetched[:limit]
+            rows = []
+            for r in rows_raw:
+                out_row = []
+                for v in r:
+                    if isinstance(v, bytes):
+                        out_row.append(f"<BLOB {len(v)} o>")
+                    else:
+                        out_row.append(v)
+                rows.append(out_row)
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            return {
+                "query": raw_q,
+                "columns": cols,
+                "rows": rows,
+                "row_count": len(rows),
+                "truncated": truncated,
+                "limit": limit,
+                "elapsed_ms": elapsed_ms,
+            }
+        except sqlite3.OperationalError as exc:
+            msg = str(exc)
+            if "interrupted" in msg.lower():
+                raise ValueError(f"Requête interrompue (délai dépassé : {timeout_s:.1f} s).") from exc
+            if "not authorized" in msg.lower():
+                raise ValueError("Opération interdite : l'explorateur SQL est strictement en lecture seule.") from exc
+            raise ValueError(f"Erreur SQL : {msg}") from exc
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"Erreur SQL : {exc}") from exc
+        finally:
+            conn.close()
 
 
 def _load_chartjs_scripts_inline() -> str:
@@ -1320,6 +2009,30 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
   border-radius: 9px; padding: 10px 14px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   display: flex; align-items: center; gap: 10px; font-size: 12px;
 }}
+.sql-layout {{ display: grid; grid-template-columns: 270px 1fr; gap: 14px; align-items: start; }}
+@media (max-width: 960px) {{ .sql-layout {{ grid-template-columns: 1fr; }} }}
+.sql-schema-item {{
+  display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  padding: 6px 8px; border-radius: 7px; cursor: pointer; font-size: 12px;
+  border: 1px solid transparent; margin-bottom: 3px;
+}}
+.sql-schema-item:hover {{ background: var(--card2); border-color: var(--border); }}
+.sql-schema-item.active {{ background: rgba(249,115,22,0.14); border-color: var(--accent); }}
+.sql-schema-cols {{
+  padding: 4px 8px 8px 16px; font-size: 11px; color: var(--muted);
+  font-family: ui-monospace, Consolas, monospace; line-height: 1.5;
+}}
+.sql-editor {{
+  width: 100%; min-height: 130px; resize: vertical;
+  background: var(--card2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px; line-height: 1.45;
+}}
+.sql-editor:focus {{ outline: none; border-color: var(--accent); }}
+.sql-presets {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
+.sql-presets button {{ font-size: 11px; padding: 5px 9px; }}
+.sql-table-wrap {{ overflow: auto; max-height: 460px; margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; }}
+.sql-table-wrap th {{ position: sticky; top: 0; background: var(--card2); z-index: 1; }}
 </style>
 {chart_scripts}
 </head>
@@ -1349,6 +2062,7 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
     <button class="tab active" data-tab="reports" onclick="switchTab('reports')">📋 Rapports</button>
     <button class="tab" data-tab="files" onclick="switchTab('files')">📁 Tous les fichiers du dossier</button>
     <button class="tab" id="tabCompareBtn" data-tab="compare" onclick="switchTab('compare')">📈 Comparateur <span id="compareCountBadge" class="pill p-info" style="font-size:10px;padding:1px 6px">0</span></button>
+    <button class="tab" id="tabSqlBtn" data-tab="sql" onclick="switchTab('sql')">🗄 Explorateur SQL</button>
     <span id="reportTabsContainer" style="display:inline-flex;gap:8px;flex-wrap:wrap"></span>
     <button class="tab hidden" id="tabPreviewBtn" data-tab="preview" onclick="switchTab('preview')">👁️ Aperçu fichier</button>
   </div>
@@ -1458,6 +2172,7 @@ iframe.doc-frame {{ width: 100%; height: 680px; border: 1px solid var(--border);
   <section id="view-report" class="hidden"></section>
   <section id="view-preview" class="hidden"></section>
   <section id="view-compare" class="hidden"></section>
+  <section id="view-sql" class="hidden"></section>
 </main>
 <div id="cmpToast" class="cmp-toast hidden"></div>
 
@@ -1533,16 +2248,17 @@ function renderReportTabsBar() {{
 function switchTab(name) {{
   ACTIVE_TAB = name;
   if (name !== "report") ACTIVE_REPORT_ID = null;
-  for (const id of ["reports", "files", "report", "preview", "compare"]) {{
+  for (const id of ["reports", "files", "report", "preview", "compare", "sql"]) {{
     document.getElementById("view-" + id).classList.toggle("hidden", id !== name);
   }}
   document.querySelectorAll("#tabBar > .tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   renderReportTabsBar();
-  const hideExplorer = (name === "report" || name === "preview" || name === "compare");
+  const hideExplorer = (name === "report" || name === "preview" || name === "compare" || name === "sql");
   document.getElementById("filterBar").classList.toggle("hidden", hideExplorer);
   const lay = document.getElementById("explorerLayout");
   if (lay) lay.classList.toggle("hidden", hideExplorer);
   if (name === "compare") renderCompareView();
+  if (name === "sql") renderSqlExplorer();
 }}
 
 function debouncedLoad() {{
@@ -3671,12 +4387,189 @@ async function previewFile(relPath) {{
   switchTab("preview");
 }}
 
+let SQL_SCHEMA = null;
+let SQL_LAST_RESULT = null;
+let SQL_ACTIVE_OBJ = "";
+const SQL_PRESETS = [
+  {{ label: "Synthèse santé", sql: "SELECT exported_at, system_name, model, verdict_label, critical_faults_count, throttle_detected, gpu_hotspot_max_c, alerts_count, chassis_cover, hw_changes FROM v_reports_health ORDER BY exported_at DESC LIMIT 100;" }},
+  {{ label: "GPU les plus chauds", sql: "SELECT system_name, gpu_label, temp_core_max_c, temp_hotspot_max_c, delta_hotspot_moy_c, temp_vram_max_c, power_moy_w, throttle_detected, ambient_temp, hw_changes FROM v_gpu_thermal ORDER BY temp_hotspot_max_c DESC LIMIT 100;" }},
+  {{ label: "Throttling GPU", sql: "SELECT exported_at, system_name, gpu_label, temp_core_max_c, temp_hotspot_max_c, throttle_samples, fan_speed, chassis_cover, hw_changes FROM v_gpu_thermal WHERE throttle_detected = 1 ORDER BY exported_at DESC;" }},
+  {{ label: "Alertes & erreurs", sql: "SELECT exported_at, system_name, severity, category, bench_name, title, device, description FROM v_top_alerts ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, exported_at DESC LIMIT 200;" }},
+  {{ label: "CPU0/CPU1 & disques", sql: "SELECT exported_at, system_name, sensor_label, category, value_max, value_avg, unit, ambient_temp, hw_changes FROM v_sensors_overview ORDER BY value_max DESC LIMIT 150;" }},
+  {{ label: "Comparatif par modèle", sql: "SELECT COALESCE(NULLIF(model,''), '(non renseigné)') AS modele, COUNT(*) AS nb_rapports, SUM(CASE WHEN critical_faults_count > 0 OR failed_count > 0 THEN 1 ELSE 0 END) AS nb_en_erreur, SUM(throttle_detected) AS nb_throttle, ROUND(AVG(gpu_hotspot_max_c), 1) AS hotspot_moy_c, ROUND(MAX(gpu_hotspot_max_c), 1) AS hotspot_max_c FROM reports GROUP BY modele ORDER BY nb_rapports DESC;" }},
+  {{ label: "Modifs physiques R&D", sql: "SELECT exported_at, system_name, model, board_product, chassis_cover, ambient_temp, fan_speed, hw_changes, verdict_label, gpu_hotspot_max_c FROM reports WHERE COALESCE(TRIM(hw_changes),'') <> '' ORDER BY exported_at DESC;" }},
+];
+
+async function renderSqlExplorer(forceSchema = false) {{
+  const root = document.getElementById("view-sql");
+  if (!root) return;
+  if (!root.dataset.built) {{
+    root.dataset.built = "1";
+    const presetBtns = SQL_PRESETS.map((p, i) =>
+      `<button type="button" onclick="applySqlPreset(${{i}})">${{esc(p.label)}}</button>`
+    ).join("");
+    root.innerHTML = `
+      <div class="sql-layout">
+        <aside class="card" style="padding:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <b style="font-size:13px">🗄 Tables &amp; vues SQL</b>
+            <button type="button" style="font-size:11px;padding:3px 7px" onclick="loadSqlSchema(true)">↻</button>
+          </div>
+          <div id="sqlSchemaMeta" style="font-size:11px;color:var(--muted);margin-bottom:8px">Chargement…</div>
+          <div id="sqlSchemaList"></div>
+        </aside>
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+            <div>
+              <h2 style="margin:0;font-size:16px">🗄 Explorateur SQL (lecture seule)</h2>
+              <small style="color:var(--muted)">Requêtes <tt>SELECT</tt> / <tt>WITH</tt> / <tt>EXPLAIN</tt> directement sur <tt>benchsuite.db</tt> (protégé en lecture seule, délai 3 s).</small>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <label style="font-size:12px;color:var(--muted)">Limite :
+                <select id="sqlLimitSel" style="padding:4px 6px">
+                  <option value="100">100</option>
+                  <option value="500" selected>500</option>
+                  <option value="1000">1000</option>
+                  <option value="2000">2000</option>
+                </select>
+              </label>
+              <button type="button" class="btn-accent" onclick="runSqlQuery()">▶ Exécuter (Ctrl+Entrée)</button>
+            </div>
+          </div>
+          <div class="sql-presets">${{presetBtns}}</div>
+          <textarea id="sqlEditor" class="sql-editor" spellcheck="false" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){{event.preventDefault();runSqlQuery();}}">${{esc(SQL_PRESETS[0].sql)}}</textarea>
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px">
+            <span id="sqlStatus" style="font-size:12px;color:var(--muted)">Prêt.</span>
+            <div class="links">
+              <button type="button" id="sqlExportCsvBtn" disabled onclick="exportSqlResult('csv')">⬇ Export CSV</button>
+              <button type="button" id="sqlExportJsonBtn" disabled onclick="exportSqlResult('json')">⬇ Export JSON</button>
+            </div>
+          </div>
+          <div id="sqlResultBox"></div>
+        </div>
+      </div>`;
+  }}
+  if (!SQL_SCHEMA || forceSchema) {{
+    await loadSqlSchema(forceSchema);
+  }}
+  if (!SQL_LAST_RESULT) {{
+    runSqlQuery();
+  }}
+}}
+
+async function loadSqlSchema(force = false) {{
+  const list = document.getElementById("sqlSchemaList");
+  const meta = document.getElementById("sqlSchemaMeta");
+  if (!list || !meta) return;
+  if (force || !SQL_SCHEMA) {{
+    try {{
+      const res = await fetch("/api/sql_schema");
+      SQL_SCHEMA = await res.json();
+    }} catch (e) {{
+      meta.textContent = "Erreur de lecture du schéma : " + e;
+      return;
+    }}
+  }}
+  meta.textContent = `Schéma v${{SQL_SCHEMA.schema_version}} · ${{SQL_SCHEMA.fts5_enabled ? "FTS5 actif" : "FTS5 indisponible"}} · journal ${{SQL_SCHEMA.journal_mode}}`;
+  const objs = SQL_SCHEMA.objects || [];
+  list.innerHTML = objs.map(o => {{
+    const icon = o.type === "view" ? "👁" : (o.name === "reports_fts" ? "🔎" : "📋");
+    const active = (SQL_ACTIVE_OBJ === o.name);
+    const colsHtml = active && (o.columns || []).length
+      ? `<div class="sql-schema-cols">${{o.columns.map(c => `${{esc(c.name)}} <span style="opacity:.6">${{esc(c.type || "")}}</span>`).join("<br>")}}</div>`
+      : "";
+    return `<div class="sql-schema-item ${{active ? "active" : ""}}" onclick="selectSqlObject(${{escJs(o.name)}})" title="Cliquer pour voir les colonnes et charger un aperçu">
+      <span>${{icon}} <b>${{esc(o.name)}}</b></span>
+      <span class="pill p-muted" style="font-size:10px;padding:1px 6px">${{o.row_count ?? "?"}}</span>
+    </div>${{colsHtml}}`;
+  }}).join("");
+}}
+
+function selectSqlObject(name) {{
+  SQL_ACTIVE_OBJ = (SQL_ACTIVE_OBJ === name) ? "" : name;
+  loadSqlSchema(false);
+  const ed = document.getElementById("sqlEditor");
+  if (ed && SQL_ACTIVE_OBJ) {{
+    ed.value = `SELECT * FROM "${{name}}" LIMIT 100;`;
+    runSqlQuery();
+  }}
+}}
+
+function applySqlPreset(idx) {{
+  const p = SQL_PRESETS[idx];
+  const ed = document.getElementById("sqlEditor");
+  if (!p || !ed) return;
+  ed.value = p.sql;
+  runSqlQuery();
+}}
+
+async function runSqlQuery() {{
+  const ed = document.getElementById("sqlEditor");
+  const st = document.getElementById("sqlStatus");
+  const box = document.getElementById("sqlResultBox");
+  const limEl = document.getElementById("sqlLimitSel");
+  const bCsv = document.getElementById("sqlExportCsvBtn");
+  const bJson = document.getElementById("sqlExportJsonBtn");
+  if (!ed || !st || !box) return;
+  const query = ed.value.trim();
+  const limit = Number((limEl && limEl.value) || 500);
+  st.textContent = "Exécution…";
+  st.style.color = "var(--muted)";
+  try {{
+    const res = await fetch("/api/sql", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ query, limit }}),
+    }});
+    const data = await res.json();
+    if (!res.ok || data.error) {{
+      SQL_LAST_RESULT = null;
+      if (bCsv) bCsv.disabled = true;
+      if (bJson) bJson.disabled = true;
+      st.textContent = "⛔ " + (data.error || "Erreur SQL");
+      st.style.color = "#f38ba8";
+      box.innerHTML = "";
+      return;
+    }}
+    SQL_LAST_RESULT = data;
+    if (bCsv) bCsv.disabled = false;
+    if (bJson) bJson.disabled = false;
+    const trunc = data.truncated ? ` (tronqué à ${{data.limit}} lignes)` : "";
+    st.textContent = `✓ ${{data.row_count}} ligne(s)${{trunc}} · ${{data.elapsed_ms}} ms`;
+    st.style.color = "#a6e3a1";
+    const cols = data.columns || [];
+    if (!cols.length) {{
+      box.innerHTML = `<p style="color:var(--muted);font-size:12px;margin-top:10px">Aucune colonne retournée.</p>`;
+      return;
+    }}
+    const head = cols.map(c => `<th>${{esc(c)}}</th>`).join("");
+    const body = (data.rows || []).map(row =>
+      "<tr>" + row.map(v => `<td>${{v === null || v === undefined ? '<span style="color:var(--muted)">NULL</span>' : esc(String(v))}}</td>`).join("") + "</tr>"
+    ).join("");
+    box.innerHTML = `<div class="sql-table-wrap"><table><thead><tr>${{head}}</tr></thead><tbody>${{body}}</tbody></table></div>`;
+  }} catch (e) {{
+    st.textContent = "⛔ Erreur réseau : " + e;
+    st.style.color = "#f38ba8";
+  }}
+}}
+
+function exportSqlResult(fmt) {{
+  const ed = document.getElementById("sqlEditor");
+  const limEl = document.getElementById("sqlLimitSel");
+  if (!ed) return;
+  const q = encodeURIComponent(ed.value.trim());
+  const lim = encodeURIComponent((limEl && limEl.value) || 500);
+  window.location.href = `/api/sql_export?format=${{encodeURIComponent(fmt)}}&limit=${{lim}}&q=${{q}}`;
+}}
+
 async function rescanDir() {{
   const btn = document.getElementById("btnRescan");
   btn.disabled = true; btn.textContent = "⏳ Scan…";
   try {{
     await fetch("/api/rescan", {{ method: "POST" }});
     await loadOverview();
+    SQL_SCHEMA = null;
+    if (ACTIVE_TAB === "sql") await loadSqlSchema(true);
   }} finally {{
     btn.disabled = false; btn.textContent = "↻ Réindexer";
   }}
@@ -3866,6 +4759,45 @@ def make_handler(db: BenchSuiteDB):
                 )
                 return
 
+            if parsed.path == "/api/sql_schema":
+                try:
+                    self._send_json(db.get_sql_schema())
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
+
+            if parsed.path == "/api/sql_export":
+                fmt = (q1("format") or "csv").lower()
+                query = q1("q")
+                try:
+                    lim = int(q1("limit") or 500)
+                except ValueError:
+                    lim = 500
+                try:
+                    res = db.execute_readonly_sql(query, max_rows=lim)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                if fmt == "json":
+                    objs = [dict(zip(res["columns"], row)) for row in res["rows"]]
+                    body = json.dumps(objs, ensure_ascii=False, indent=2).encode("utf-8")
+                    self._send_bytes(
+                        body, "application/json; charset=utf-8",
+                        extra_headers={"Content-Disposition": 'attachment; filename="benchsuite_sql.json"'},
+                    )
+                else:
+                    buf = io.StringIO()
+                    w = csv.writer(buf, delimiter=";")
+                    w.writerow(res["columns"])
+                    for row in res["rows"]:
+                        w.writerow(["" if v is None else v for v in row])
+                    body = ("\ufeff" + buf.getvalue()).encode("utf-8")
+                    self._send_bytes(
+                        body, "text/csv; charset=utf-8",
+                        extra_headers={"Content-Disposition": 'attachment; filename="benchsuite_sql.csv"'},
+                    )
+                return
+
             self._send_bytes(b"Not found", "text/plain; charset=utf-8", 404)
 
         def do_POST(self) -> None:
@@ -3873,6 +4805,26 @@ def make_handler(db: BenchSuiteDB):
             if parsed.path == "/api/rescan":
                 res = db.scan()
                 self._send_json(res)
+                return
+            if parsed.path == "/api/sql":
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 65536:
+                    self._send_json({"error": "Requête invalide (taille hors limites)."}, 400)
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
+                    query = str(payload.get("query") or "")
+                    limit = int(payload.get("limit") or 500)
+                except Exception:
+                    self._send_json({"error": "Corps JSON invalide."}, 400)
+                    return
+                try:
+                    self._send_json(db.execute_readonly_sql(query, max_rows=limit))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
                 return
             self._send_json({"error": "Not found"}, 404)
 
