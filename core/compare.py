@@ -86,6 +86,109 @@ def load_report_payload(path: str) -> dict:
     return data
 
 
+_IGNORED_DIR_FILES = {
+    "state.json",
+    "session.json",
+    "inventaire_avant.json",
+    "inventaire_apres.json",
+    "inventaire_diff.json",
+    "report_meta.json",
+}
+
+
+def _is_benchsuite_payload(data: dict) -> bool:
+    if not isinstance(data, dict):
+        return False
+    return bool(data.get("benchsuite_version") or ("results" in data and isinstance(data.get("results"), list)))
+
+
+def collect_reports_from_dir(folder: str, dedupe_by_name: bool = True) -> List[Tuple[str, str, dict]]:
+    """Collecte récursivement les rapports BenchSuite (``.json`` prioritaires, sinon ``.html``) dans ``folder``.
+
+    Ignore les fichiers techniques (``state.json``, ``session.json``, ``inventaire_*.json``),
+    les comparaisons déjà générées (``comparaison_*.html``) et, si ``dedupe_by_name`` est vrai,
+    conserve le rapport le plus récent par ``system_name``.
+
+    Retourne une liste triée ``[(label, path, payload), ...]``.
+    """
+    candidates: List[Tuple[str, float, str, str, dict]] = []
+    # 1. Parcourir les dossiers : .json prioritaires sur .html dans le même dossier/horodatage
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "__pycache__")
+        json_stems = set()
+        for fname in sorted(filenames):
+            low = fname.lower()
+            if fname.startswith(".") or low in _IGNORED_DIR_FILES:
+                continue
+            if low.startswith("comparaison_") and low.endswith(".html"):
+                continue
+            if low.startswith("inventaire_") and low.endswith(".json"):
+                continue
+            if low.endswith(".json"):
+                fpath = os.path.join(dirpath, fname)
+                try:
+                    data = load_report_payload(fpath)
+                except Exception:
+                    continue
+                if not _is_benchsuite_payload(data):
+                    continue
+                meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+                sys_obj = data.get("system") if isinstance(data.get("system"), dict) else {}
+                label = (
+                    str(meta.get("system_name") or "").strip()
+                    or str(sys_obj.get("name") or "").strip()
+                    or os.path.splitext(fname)[0]
+                )
+                exp = str(data.get("exported_at") or "")
+                try:
+                    mt = os.path.getmtime(fpath)
+                except OSError:
+                    mt = 0.0
+                json_stems.add(os.path.splitext(low)[0])
+                candidates.append((exp, mt, label, fpath, data))
+        for fname in sorted(filenames):
+            low = fname.lower()
+            if not low.endswith((".html", ".htm")) or fname.startswith("."):
+                continue
+            if low.startswith(("comparaison_", "rapport_alimentation_")):
+                continue
+            stem = os.path.splitext(low)[0]
+            if stem in json_stems or (stem.endswith("_modifie") and stem[:-8] in json_stems):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            try:
+                data = load_report_payload(fpath)
+            except Exception:
+                continue
+            if not _is_benchsuite_payload(data):
+                continue
+            meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+            sys_obj = data.get("system") if isinstance(data.get("system"), dict) else {}
+            label = (
+                str(meta.get("system_name") or "").strip()
+                or str(sys_obj.get("name") or "").strip()
+                or os.path.splitext(fname)[0]
+            )
+            exp = str(data.get("exported_at") or "")
+            try:
+                mt = os.path.getmtime(fpath)
+            except OSError:
+                mt = 0.0
+            candidates.append((exp, mt, label, fpath, data))
+
+    if dedupe_by_name:
+        latest: Dict[str, Tuple[str, float, str, str, dict]] = {}
+        for item in candidates:
+            key = item[2].lower()
+            prev = latest.get(key)
+            if prev is None or (item[0], item[1]) > (prev[0], prev[1]):
+                latest[key] = item
+        candidates = list(latest.values())
+
+    candidates.sort(key=lambda x: (x[2].lower(), x[0]))
+    return [(label, fpath, data) for _, _, label, fpath, data in candidates]
+
+
 def _to_float(val: Any) -> Optional[float]:
     if isinstance(val, bool) or val is None:
         return None

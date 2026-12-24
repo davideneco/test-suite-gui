@@ -270,6 +270,111 @@ global.localStorage = {getItem:()=>null,setItem:_noop};
             self.assertIn("Meilleur essai : Proto_Pad_3mm", html_txt)
             self.assertIn("Pad 3 mm", html_txt)
 
+    def test_collect_reports_from_dir_and_cli_diff_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_ref = os.path.join(tmp, "Ref")
+            sub_pro = os.path.join(tmp, "Proto")
+            os.makedirs(sub_ref)
+            os.makedirs(sub_pro)
+            # Fichiers techniques à ignorer
+            for ign in ("state.json", "session.json", "inventaire_avant.json", "comparaison_old.html"):
+                with open(os.path.join(tmp, ign), "w", encoding="utf-8") as f:
+                    f.write("{}" if ign.endswith(".json") else "<html></html>")
+            # Ancien + nouveau rapport pour le même system_name : seul le plus récent doit être retenu
+            old_ref = _make_payload("Ref_Origine", gpu0_hotspot=95.0)
+            old_ref["exported_at"] = "2026-12-01T08:00:00"
+            new_ref = _make_payload("Ref_Origine", gpu0_hotspot=88.0)
+            new_ref["exported_at"] = "2026-12-02T08:00:00"
+            with open(os.path.join(sub_ref, "Ref_Origine_old.json"), "w", encoding="utf-8") as f:
+                json.dump(old_ref, f)
+            with open(os.path.join(sub_ref, "Ref_Origine_new.json"), "w", encoding="utf-8") as f:
+                json.dump(new_ref, f)
+            # Un rapport au format HTML seul (sans .json correspondant)
+            res = BenchmarkResult(
+                name="gpu-burn",
+                category="GPU",
+                score=10.0,
+                unit="TFLOPS",
+                duration_s=30.0,
+                raw_output="OK",
+                status="ok",
+                metrics={"gpu0_temp_hotspot_max_c": 81.5},
+            )
+            export_html([res], sub_pro, report_meta={"system_name": "Proto_HTML_Dir", "hw_changes": "Pâte PTM7950"}, system_info_data={})
+
+            found = compare.collect_reports_from_dir(tmp)
+            names = [x[0] for x in found]
+            self.assertEqual(names, ["Proto_HTML_Dir", "Ref_Origine"])
+            ref_payload = dict((x[0], x[2]) for x in found)["Ref_Origine"]
+            self.assertEqual(ref_payload["exported_at"], "2026-12-02T08:00:00")
+
+            cli_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py")
+            proc = subprocess.run(
+                [sys.executable, cli_path, "--diff", tmp],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("Proto_HTML_Dir", proc.stdout)
+            self.assertIn("Ref_Origine", proc.stdout)
+            self.assertIn("−6,5 °C", proc.stdout)
+
+    def test_viewer_lot1_sqlite_migration_and_compare_conclusion_js(self):
+        import sqlite3
+        from pathlib import Path
+        from windows_viewer import benchsuite_viewer as bv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "benchsuite.db"
+            # Simule une ancienne base SQLite sans les 5 colonnes du Lot 1
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE reports (id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT UNIQUE NOT NULL, "
+                "dir_rel_path TEXT NOT NULL, file_name TEXT NOT NULL, file_size INTEGER NOT NULL, "
+                "mtime REAL NOT NULL, sha1 TEXT NOT NULL, exported_at TEXT, benchsuite_version TEXT, "
+                "system_name TEXT, model TEXT, serial TEXT, order_no TEXT, operator TEXT, client TEXT, "
+                "ambient_temp TEXT, fan_speed TEXT, verdict_status TEXT, verdict_label TEXT, "
+                "critical_faults_count INTEGER DEFAULT 0, warn_faults_count INTEGER DEFAULT 0, "
+                "bench_count INTEGER DEFAULT 0, ok_count INTEGER DEFAULT 0, failed_count INTEGER DEFAULT 0, "
+                "stopped_count INTEGER DEFAULT 0, skipped_count INTEGER DEFAULT 0, cpu_model TEXT, "
+                "ram_total_gb REAL, os_info TEXT, gpu_count INTEGER DEFAULT 0, gpu_temp_max_c REAL, "
+                "gpu_hotspot_max_c REAL, throttle_detected INTEGER DEFAULT 0, pcie_anomalies_count INTEGER DEFAULT 0, "
+                "inventory_diffs_count INTEGER DEFAULT 0, incomplete_sections_count INTEGER DEFAULT 0, "
+                "dmesg_rel_path TEXT, html_rel_path TEXT, pdf_rel_path TEXT, csv_rel_path TEXT, alerts_summary TEXT)"
+            )
+            conn.commit()
+            conn.close()
+
+            payload = _make_payload("Proto_Pad_3mm", gpu0_hotspot=82.0, hw_changes="Pad 3 mm", chassis_cover="Ouvert")
+            payload["metadata"]["board_product"] = "X13DEI-T"
+            payload["metadata"]["chassis_serial"] = "CH-99"
+            payload["metadata"]["board_serial"] = "MB-42"
+            jpath = root / "Proto_Pad_3mm_20261224_100000.json"
+            jpath.write_text(json.dumps(payload), encoding="utf-8")
+
+            db = bv.BenchSuiteDB(root, db_path)
+            db.scan()
+            state = db.get_overview(q="MB-42")
+            self.assertEqual(len(state["reports"]), 1)
+            r = state["reports"][0]
+            self.assertEqual(r["board_product"], "X13DEI-T")
+            self.assertEqual(r["chassis_serial"], "CH-99")
+            self.assertEqual(r["board_serial"], "MB-42")
+            self.assertEqual(r["chassis_cover"], "Ouvert")
+            self.assertEqual(r["hw_changes"], "Pad 3 mm")
+
+            if shutil.which("node"):
+                page = bv.build_viewer_html()
+                scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", page, re.S)
+                self.assertTrue(scripts)
+                js_path = os.path.join(tmp, "viewer.js")
+                with open(js_path, "w", encoding="utf-8") as f:
+                    f.write(scripts[-1])
+                chk = subprocess.run(["node", "--check", js_path], capture_output=True, text=True, timeout=15)
+                self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,7 +102,7 @@ def print_banner():
  |  _ \\ / _ \\ '_ \\ / __| '_ \\ \\___ \\| | | | | __/ _ \\
  | |_) |  __/ | | | (__| | | | ___) | |_| | | ||  __/
  |____/ \\___|_| |_|\\___|_| |_||____/ \\__,_|_|\\__\\___|{TermColor.RESET}
-                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.46{TermColor.RESET}
+                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.47{TermColor.RESET}
 """
     print(banner)
 
@@ -953,11 +953,16 @@ def main(argv=None):
         return rc
     if args.diff:
         from core import compare as cmp_mod
-        if len(args.diff) < 2:
-            print(f"{TermColor.RED}Erreur : --diff attend au moins 2 rapports (.json ou .html).{TermColor.RESET}")
-            return EXIT_USAGE
         loaded = []
         for path in args.diff:
+            if os.path.isdir(path):
+                found = cmp_mod.collect_reports_from_dir(path)
+                if not found:
+                    print(f"{TermColor.YELLOW}⚠ Aucun rapport BenchSuite trouvé dans {path}{TermColor.RESET}")
+                    continue
+                for label, fpath, payload in found:
+                    loaded.append((label, payload))
+                continue
             try:
                 payload = cmp_mod.load_report_payload(path)
                 meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
@@ -971,10 +976,15 @@ def main(argv=None):
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 print(f"{TermColor.RED}✗ Impossible de lire {path} : {exc}{TermColor.RESET}")
                 return EXIT_USAGE
+        if len(loaded) < 2:
+            print(f"{TermColor.RED}Erreur : --diff attend au moins 2 rapports (.json/.html ou un dossier contenant 2+ essais).{TermColor.RESET}")
+            return EXIT_USAGE
         comp = cmp_mod.compare_reports(loaded)
         print(cmp_mod.render_comparison_text(comp))
         if not args.no_export:
-            out_dir = args.diff_out or os.path.dirname(os.path.abspath(args.diff[0])) or "."
+            first_arg = os.path.abspath(args.diff[0])
+            default_dir = first_arg if os.path.isdir(first_arg) else (os.path.dirname(first_arg) or ".")
+            out_dir = args.diff_out or default_dir
             out_path = os.path.join(out_dir, cmp_mod.default_comparison_filename(comp))
             try:
                 cmp_mod.render_comparison_html(comp, out_path=out_path)

@@ -401,7 +401,37 @@ def export_pdf(results: List[BenchmarkResult], out_dir: str,
         vt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,-1), colors.HexColor(vbg)), ("BOX", (0,0), (-1,-1), 1, colors.HexColor(vcol)),
                                 ("PADDING", (0,0), (-1,-1), 5)]))
         story.append(vt)
+        story.append(Spacer(1, 3*mm))
+
+    # Conclusion automatique (cohérente avec le rapport HTML et ./cli.py --diff)
+    try:
+        from core.compare import format_single_conclusion, summarize_report
+        _cs = summarize_report(payload)
+        _ct = format_single_conclusion(payload)
+        if _cs["critical_errors"] > 0:
+            _cbg, _ccol = "#fee2e2", "#b91c1c"
+        elif _cs["throttle_events"] > 0 or _cs["warning_errors"] > 0:
+            _cbg, _ccol = "#fef9c3", "#a16207"
+        elif _cs["ok_count"] > 0:
+            _cbg, _ccol = "#dcfce7", "#15803d"
+        else:
+            _cbg, _ccol = "#f1f5f9", "#475569"
+        _ctbl = Table(
+            [[Paragraph(
+                f"<b><font color='{_ccol}'>Conclusion automatique</font></b><br/>{_html.escape(_ct)}",
+                normal,
+            )]],
+            colWidths=[182*mm],
+        )
+        _ctbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(_cbg)),
+            ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor(_ccol)),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(_ctbl)
         story.append(Spacer(1, 4*mm))
+    except Exception:
+        pass
 
     # Audit matériel et alertes dédupliquées pour affichage dans le PDF
     alerts = _collect_report_alerts(results, system_info_data, report_meta)

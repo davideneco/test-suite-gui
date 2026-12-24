@@ -49,6 +49,7 @@ version graphique. **↑↓** choisir · **→ / Entrée** ouvrir ou modifier ·
 ./cli.py -b gpu_fryer -p gpu_fryer.time_s=120      # un seul test du catalogue
 ./cli.py --info-report -s MA-MACHINE               # rapport « informations système », sans aucun test
 ./cli.py --diff ref.html proto.html                # compare 2+ rapports (.json/.html) — « Qui est mieux ? » + HTML
+./cli.py --diff ./dossier_essais/                  # compare tous les derniers essais d'un dossier
 ./cli.py --diff a.json b.json c.json --diff-out .  # dossier de sortie explicite pour le rapport HTML comparatif
 ```
 

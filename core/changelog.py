@@ -2,6 +2,20 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.47 — Lot 3 : conclusions &amp; champs R&amp;D dans PDF, CLI dossier et viewer Windows :</b> "
+    "(1) <b>Rapport PDF (<tt>exporters/pdf_report.py</tt>) :</b> ajout du bloc <i>Conclusion automatique</i> "
+    "juste après le verdict, identique au HTML et au CLI (nom d’essai, fiabilité, throttling, températures clés, "
+    "puissance et modifications physiques). "
+    "(2) <b>CLI <tt>--diff</tt> par dossier (<tt>core/compare.py</tt>, <tt>cli.py</tt>) :</b> "
+    "accepte désormais directement un dossier (<tt>./cli.py --diff ./R3103/</tt>), sélectionne le rapport le plus récent "
+    "par <tt>system_name</tt> (<tt>.json</tt> prioritaire, sinon <tt>.html</tt>) et ignore les annexes "
+    "(<tt>state.json</tt>, <tt>session.json</tt>, <tt>inventaire_*.json</tt>, <tt>comparaison_*.html</tt>). "
+    "(3) <b>Viewer Windows (<tt>windows_viewer/benchsuite_viewer.py</tt>) :</b> migration SQLite douce ajoutant "
+    "<tt>board_product</tt>, <tt>chassis_serial</tt>, <tt>board_serial</tt>, <tt>chassis_cover</tt> et "
+    "<tt>hw_changes</tt> (indexés dans la recherche et affichés dans la fiche détail), bandeau de "
+    "<i>Conclusion automatique</i> sur chaque rapport, et panneau interactif "
+    "<b>🏆 Conclusion comparative : Qui est mieux ?</b> dans l’onglet <i>Comparateur</i> dès 2 sources chargées "
+    "(mis à jour en direct au renommage).",
     "<b>Version 1.0.46 — conclusions automatiques &amp; comparaison A/B « Qui est mieux ? » :</b> "
     "(1) <b>Conclusion automatique par rapport :</b> chaque rapport HTML affiche désormais un bandeau "
     "<i>Conclusion automatique</i> sur le <i>Tableau de bord</i>, nommant explicitement votre essai "

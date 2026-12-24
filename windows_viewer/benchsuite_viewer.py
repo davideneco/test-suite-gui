@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VIEWER_VERSION = "1.0.46"
+VIEWER_VERSION = "1.0.47"
 DB_SCHEMA_VERSION = 1
 IGNORED_FILES = {"benchsuite.db", "benchsuite.db-wal", "benchsuite.db-shm", "benchsuite.db-journal"}
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
@@ -337,12 +337,17 @@ def _extract_report_summary(path: Path, root: Path, raw_bytes: bytes, payload_by
         "benchsuite_version": str(data.get("benchsuite_version") or ""),
         "system_name": str(meta.get("system_name") or sys_blk.get("name") or path.parent.name),
         "model": str(meta.get("model") or ""),
+        "board_product": str(meta.get("board_product") or ""),
         "serial": str(meta.get("serial") or ""),
+        "chassis_serial": str(meta.get("chassis_serial") or ""),
+        "board_serial": str(meta.get("board_serial") or ""),
         "order_no": str(meta.get("order_no") or ""),
         "operator": str(meta.get("operator") or ""),
         "client": str(meta.get("client") or ""),
         "ambient_temp": str(meta.get("ambient_temp") or ""),
         "fan_speed": str(meta.get("fan_speed") or ""),
+        "chassis_cover": str(meta.get("chassis_cover") or ""),
+        "hw_changes": str(meta.get("hw_changes") or ""),
         "verdict_status": str(verdict.get("status") or ("NON_EVALUE" if results else "INFO_SEULE")),
         "verdict_label": str(verdict.get("label") or ("Non évalué" if results else "Infos système")),
         "critical_faults_count": crit_faults,
@@ -423,12 +428,17 @@ class BenchSuiteDB:
                     benchsuite_version TEXT,
                     system_name TEXT,
                     model TEXT,
+                    board_product TEXT,
                     serial TEXT,
+                    chassis_serial TEXT,
+                    board_serial TEXT,
                     order_no TEXT,
                     operator TEXT,
                     client TEXT,
                     ambient_temp TEXT,
                     fan_speed TEXT,
+                    chassis_cover TEXT,
+                    hw_changes TEXT,
                     verdict_status TEXT,
                     verdict_label TEXT,
                     critical_faults_count INTEGER DEFAULT 0,
@@ -489,6 +499,10 @@ class BenchSuiteDB:
                 CREATE INDEX IF NOT EXISTS idx_files_dir ON files(dir_rel_path);
                 """
             )
+            existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(reports)")}
+            for col in ("board_product", "chassis_serial", "board_serial", "chassis_cover", "hw_changes"):
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE reports ADD COLUMN {col} TEXT")
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('schema_version', ?)", (str(DB_SCHEMA_VERSION),))
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('viewer_version', ?)", (VIEWER_VERSION,))
             conn.execute("INSERT OR REPLACE INTO meta_db(key, value) VALUES('root_dir', ?)", (str(self.root_dir),))
@@ -531,8 +545,10 @@ class BenchSuiteDB:
                     """
                     INSERT INTO reports (
                         rel_path, dir_rel_path, file_name, file_size, mtime, sha1,
-                        exported_at, benchsuite_version, system_name, model, serial, order_no,
-                        operator, client, ambient_temp, fan_speed, verdict_status, verdict_label,
+                        exported_at, benchsuite_version, system_name, model, board_product, serial,
+                        chassis_serial, board_serial, order_no,
+                        operator, client, ambient_temp, fan_speed, chassis_cover, hw_changes,
+                        verdict_status, verdict_label,
                         critical_faults_count, warn_faults_count, bench_count, ok_count,
                         failed_count, stopped_count, skipped_count, cpu_model, ram_total_gb,
                         os_info, gpu_count, gpu_temp_max_c, gpu_hotspot_max_c, throttle_detected,
@@ -540,8 +556,10 @@ class BenchSuiteDB:
                         alerts_summary
                     ) VALUES (
                         :rel_path, :dir_rel_path, :file_name, :file_size, :mtime, :sha1,
-                        :exported_at, :benchsuite_version, :system_name, :model, :serial, :order_no,
-                        :operator, :client, :ambient_temp, :fan_speed, :verdict_status, :verdict_label,
+                        :exported_at, :benchsuite_version, :system_name, :model, :board_product, :serial,
+                        :chassis_serial, :board_serial, :order_no,
+                        :operator, :client, :ambient_temp, :fan_speed, :chassis_cover, :hw_changes,
+                        :verdict_status, :verdict_label,
                         :critical_faults_count, :warn_faults_count, :bench_count, :ok_count,
                         :failed_count, :stopped_count, :skipped_count, :cpu_model, :ram_total_gb,
                         :os_info, :gpu_count, :gpu_temp_max_c, :gpu_hotspot_max_c, :throttle_detected,
@@ -552,9 +570,12 @@ class BenchSuiteDB:
                         dir_rel_path=excluded.dir_rel_path, file_name=excluded.file_name,
                         file_size=excluded.file_size, mtime=excluded.mtime, sha1=excluded.sha1,
                         exported_at=excluded.exported_at, benchsuite_version=excluded.benchsuite_version,
-                        system_name=excluded.system_name, model=excluded.model, serial=excluded.serial,
+                        system_name=excluded.system_name, model=excluded.model,
+                        board_product=excluded.board_product, serial=excluded.serial,
+                        chassis_serial=excluded.chassis_serial, board_serial=excluded.board_serial,
                         order_no=excluded.order_no, operator=excluded.operator, client=excluded.client,
                         ambient_temp=excluded.ambient_temp, fan_speed=excluded.fan_speed,
+                        chassis_cover=excluded.chassis_cover, hw_changes=excluded.hw_changes,
                         verdict_status=excluded.verdict_status, verdict_label=excluded.verdict_label,
                         critical_faults_count=excluded.critical_faults_count,
                         warn_faults_count=excluded.warn_faults_count, bench_count=excluded.bench_count,
@@ -935,10 +956,15 @@ class BenchSuiteDB:
                 hay = " ".join([
                     str(r.get("system_name") or ""),
                     str(r.get("serial") or ""),
+                    str(r.get("chassis_serial") or ""),
+                    str(r.get("board_serial") or ""),
                     str(r.get("model") or ""),
+                    str(r.get("board_product") or ""),
                     str(r.get("client") or ""),
                     str(r.get("order_no") or ""),
                     str(r.get("operator") or ""),
+                    str(r.get("chassis_cover") or ""),
+                    str(r.get("hw_changes") or ""),
                     str(r.get("cpu_model") or ""),
                     str(r.get("verdict_label") or ""),
                     str(r.get("alerts_summary") or ""),
@@ -2047,9 +2073,12 @@ function renderActiveReportView(slotIdx) {{
             <h2 style="margin:0">🖥️ ${{esc(r.system_name || r.file_name)}} ${{verdictBadge(r.verdict_status, r.verdict_label)}}</h2>
             <p style="margin:4px 0 0;color:var(--muted)">
               Date : <b>${{esc(dt)}}</b> · Dossier : <b>${{esc(r.dir_rel_path)}}</b> ·
-              Modèle : <b>${{esc(r.model || "—")}}</b> · N° série : <b>${{esc(r.serial || "—")}}</b> ·
-              Client : <b>${{esc(r.client || "—")}}</b> · CPU : <b>${{esc(r.cpu_model || "—")}}</b> · RAM : <b>${{r.ram_total_gb ?? "—"}} Go</b>
+              Modèle : <b>${{esc(r.model || "—")}}</b>${{r.board_product ? ` · CM : <b>${{esc(r.board_product)}}</b>` : ""}} ·
+              N° série : <b>${{esc(r.serial || "—")}}</b>${{r.chassis_serial ? ` · S/N châssis : <b>${{esc(r.chassis_serial)}}</b>` : ""}}${{r.board_serial ? ` · S/N CM : <b>${{esc(r.board_serial)}}</b>` : ""}} ·
+              Client : <b>${{esc(r.client || "—")}}</b> · CPU : <b>${{esc(r.cpu_model || "—")}}</b> · RAM : <b>${{r.ram_total_gb ?? "—"}} Go</b>${{r.chassis_cover ? ` · Capot : <b>${{esc(r.chassis_cover)}}</b>` : ""}}
             </p>
+            ${{r.hw_changes ? `<p style="margin:5px 0 0;color:var(--text);font-size:12px">🔧 Modifications physiques : <b>${{esc(r.hw_changes)}}</b></p>` : ""}}
+            ${{renderViewerSingleConclusion(p, r.system_name || r.file_name)}}
           </div>
         </div>
         <div class="links">
@@ -2568,6 +2597,7 @@ function setCompareSourceName(uid, val) {{
   drawCompareChart();
   renderCompareActiveRows();
   renderCompareSummary();
+  renderCompareConclusionPanel();
 }}
 
 function setCompareSourceTest(uid, testKey) {{
@@ -2825,6 +2855,8 @@ function renderCompareView() {{
       <div class="cmp-sources-grid">${{sourcesHtml}}</div>
     </div>
 
+    <div class="card ${{COMPARE_SOURCES.length >= 2 ? "" : "hidden"}}" id="cmpConclusionCard"></div>
+
     <div class="card ${{COMPARE_CURVES.length ? "" : "hidden"}}" id="cmpChartCard">
       <div class="toolbar" style="justify-content:space-between;margin-bottom:8px">
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
@@ -2874,6 +2906,7 @@ function renderCompareView() {{
     COMPARE_CHART.destroy();
     COMPARE_CHART = null;
   }}
+  renderCompareConclusionPanel();
 }}
 
 function renderCompareLegend() {{
@@ -3075,6 +3108,362 @@ function _computeCompareSummaryRows() {{
     }});
   }});
   return rows;
+}}
+
+const VCMP_NEUTRAL_TEMP_C = 1.0;
+const VCMP_AMBIENT_WARN_C = 2.0;
+
+function _vcmpToNum(v) {{
+  if (typeof v === "boolean" || v === null || v === undefined) return null;
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string") {{
+    const m = v.trim().match(/-?\\d+(?:[.,]\\d+)?/);
+    if (m) {{
+      const n = parseFloat(m[0].replace(",", "."));
+      return Number.isFinite(n) ? n : null;
+    }}
+  }}
+  return null;
+}}
+
+function _vcmpFmtNum(v, nd) {{
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  return v.toFixed(nd === undefined ? 1 : nd).replace(".", ",");
+}}
+
+function _vcmpFmtDelta(v, unit, nd) {{
+  const sign = v > 0 ? "+" : (v < 0 ? "−" : "");
+  const d = nd === undefined ? 1 : nd;
+  return (sign + Math.abs(v).toFixed(d) + " " + unit).replace(".", ",");
+}}
+
+function _vcmpSensorLabel(k) {{
+  let m = k.match(/^gpu(\\d+)_(core|hotspot|vram|power)$/);
+  if (m) {{
+    const map = {{ core: "cœur", hotspot: "hotspot", vram: "VRAM", power: "puissance" }};
+    return "GPU " + m[1] + " " + map[m[2]];
+  }}
+  m = k.match(/^cpu(\\d+)$/);
+  if (m) return "CPU" + m[1];
+  if (k === "cpu") return "CPU";
+  if (k === "cpu_power") return "Puissance CPU";
+  if (k === "disk_max") return "Stockage (max)";
+  m = k.match(/^(ssd|hdd)(\\d+)$/);
+  if (m) return m[1].toUpperCase() + " " + m[2];
+  return k;
+}}
+
+function _vcmpSensorPriority(k) {{
+  if (/^gpu\\d+_hotspot$/.test(k)) return 0;
+  if (/^gpu\\d+_core$/.test(k)) return 1;
+  if (/^gpu\\d+_vram$/.test(k)) return 2;
+  if (/^cpu\\d*$/.test(k)) return 3;
+  if (/^(ssd|hdd|disk)/.test(k)) return 4;
+  if (/power/.test(k)) return 5;
+  return 6;
+}}
+
+function _vcmpSetMax(obj, k, v) {{
+  if (v === null || !Number.isFinite(v) || v <= -50 || v > 10000) return;
+  if (!(k in obj) || v > obj[k]) obj[k] = Math.round(v * 100) / 100;
+}}
+
+function _vcmpArrMax(arr) {{
+  if (!Array.isArray(arr) || !arr.length) return null;
+  let mx = null;
+  arr.forEach(x => {{ const n = _vcmpToNum(x); if (n !== null && (mx === null || n > mx)) mx = n; }});
+  return mx;
+}}
+
+function _vcmpArrMean(arr) {{
+  if (!Array.isArray(arr) || !arr.length) return null;
+  let sum = 0, cnt = 0;
+  arr.forEach(x => {{ const n = _vcmpToNum(x); if (n !== null) {{ sum += n; cnt++; }} }});
+  return cnt ? sum / cnt : null;
+}}
+
+function viewerSummarizePayload(p, customName, color) {{
+  const payload = (p && typeof p === "object") ? p : {{}};
+  const meta = payload.metadata || {{}};
+  const sys = payload.system || {{}};
+  const snap = sys.snapshot_at_start || {{}};
+  const name = String(customName || meta.system_name || sys.name || "Essai").trim();
+  const temps = {{}}, powers = {{}};
+  const faultDetails = [], seenFault = {{}};
+  let okCount = 0, failed = 0, critHw = 0, warnHw = 0, throttle = 0, nicErr = 0, invFail = 0, invWarn = 0;
+  const addFault = (k, t) => {{ if (!seenFault[k] && faultDetails.length < 6) {{ seenFault[k] = true; faultDetails.push(t); }} }};
+
+  const tsum = (payload.telemetry_summary && Array.isArray(payload.telemetry_summary.gpus)) ? payload.telemetry_summary.gpus : [];
+  tsum.forEach(g => {{
+    if (!g || typeof g !== "object") return;
+    const gi = (g.gpu_index !== undefined && g.gpu_index !== null) ? g.gpu_index : 0;
+    _vcmpSetMax(temps, "gpu" + gi + "_core", _vcmpToNum(g.temp_core_max_c));
+    _vcmpSetMax(temps, "gpu" + gi + "_hotspot", _vcmpToNum(g.temp_hotspot_max_c));
+    _vcmpSetMax(temps, "gpu" + gi + "_vram", _vcmpToNum(g.temp_vram_max_c));
+    const pw = _vcmpToNum(g.power_moy_w);
+    _vcmpSetMax(powers, "gpu" + gi + "_power", pw !== null ? pw : _vcmpToNum(g.power_max_w));
+    if (g.throttle_detected || (_vcmpToNum(g.throttle_samples) || 0) > 0) {{ throttle++; addFault("thr_g" + gi, "throttling GPU " + gi); }}
+  }});
+
+  const results = Array.isArray(payload.results) ? payload.results : [];
+  results.forEach(r => {{
+    if (!r || typeof r !== "object") return;
+    const rname = String(r.name || "Test");
+    const st = String(r.status || "").toLowerCase().trim();
+    if (st === "ok") okCount++;
+    else if (st === "error" || st === "failed") {{ failed++; addFault("fail_" + rname, "échec « " + rname + " »"); }}
+    const m = (r.metrics && typeof r.metrics === "object") ? r.metrics : {{}};
+    if (m.fault_aborted) {{ critHw++; addFault("abort_" + rname, "arrêt sur panne « " + rname + " »"); }}
+    ["hardware_events", "fault_events"].forEach(ek => {{
+      if (Array.isArray(m[ek])) m[ek].forEach(ev => {{
+        if (!ev || typeof ev !== "object") return;
+        const sev = String(ev.severity || ev.level || "critical").toLowerCase();
+        const lbl = (String(ev.category || ev.type || "panne matérielle") + " " + String(ev.device || "")).trim();
+        if (["critical", "crit", "fail", "error", "fatal"].includes(sev)) {{ critHw++; addFault("ec_" + lbl, lbl); }}
+        else {{ warnHw++; addFault("ew_" + lbl, lbl); }}
+      }});
+    }});
+    const ne = _vcmpToNum(m.nic_hw_errors);
+    if (ne && ne > 0) {{ nicErr += Math.round(ne); addFault("nic", Math.round(ne) + " erreur(s) NIC"); }}
+    if (m.throttle_detected || m.cpu_throttle_detected) {{ throttle++; addFault("thr_" + rname, "throttling sur « " + rname + " »"); }}
+
+    if (m.series && typeof m.series === "object") {{
+      Object.entries(m.series).forEach(([rk, arr]) => {{
+        if (!Array.isArray(arr) || !arr.length) return;
+        const k = rk.toLowerCase().trim();
+        if (k === "t" || k === "time" || k === "series_t") return;
+        let mg = k.match(/^gpu(\\d+)_(.+)$/);
+        if (mg) {{
+          const gi = mg[1], sub = mg[2], mx = _vcmpArrMax(arr);
+          if (mx === null) return;
+          if (sub.includes("hotspot") || sub.includes("junction")) _vcmpSetMax(temps, "gpu" + gi + "_hotspot", mx);
+          else if (sub.includes("vram") || sub.includes("mem_temp") || sub.includes("memory_temp")) _vcmpSetMax(temps, "gpu" + gi + "_vram", mx);
+          else if (sub.includes("temp") || sub.includes("core")) _vcmpSetMax(temps, "gpu" + gi + "_core", mx);
+          else if (sub.includes("power") || sub.includes("watt")) {{ const mn = _vcmpArrMean(arr); _vcmpSetMax(powers, "gpu" + gi + "_power", mn !== null ? mn : mx); }}
+          return;
+        }}
+        let mc = k.match(/^cpu(\\d+).*temp/);
+        if (mc) {{ _vcmpSetMax(temps, "cpu" + mc[1], _vcmpArrMax(arr)); return; }}
+        if ((k.includes("cpu_temp") || k.includes("package_temp") || k.includes("tctl") || k.includes("tdie")) && !k.includes("limit")) {{ _vcmpSetMax(temps, "cpu", _vcmpArrMax(arr)); return; }}
+        if ((k.includes("cpu") && (k.includes("power") || k.includes("watt"))) || k === "rapl_power_w") {{ const mn = _vcmpArrMean(arr); _vcmpSetMax(powers, "cpu_power", mn !== null ? mn : _vcmpArrMax(arr)); return; }}
+        let ms = k.match(/^(ssd|hdd)(\\d+).*temp/);
+        if (ms) {{ _vcmpSetMax(temps, ms[1] + ms[2], _vcmpArrMax(arr)); return; }}
+        if ((k.includes("disk") || k.includes("nvme") || k.includes("drive")) && k.includes("temp") && !k.includes("limit")) _vcmpSetMax(temps, "disk_max", _vcmpArrMax(arr));
+      }});
+    }}
+
+    Object.entries(m).forEach(([mk, mv]) => {{
+      if (mk === "series") return;
+      const fv = _vcmpToNum(mv);
+      if (fv === null) return;
+      const kl = mk.toLowerCase();
+      let mg = kl.match(/^gpu(\\d+)_(.+)$/);
+      if (mg) {{
+        const gi = mg[1], sub = mg[2];
+        if (sub.includes("throttle_samples") && fv > 0) {{ throttle++; addFault("thr_g" + gi, "throttling GPU " + gi); }}
+        else if (sub.includes("hotspot") && sub.includes("max")) _vcmpSetMax(temps, "gpu" + gi + "_hotspot", fv);
+        else if ((sub.includes("vram") || sub.includes("mem_temp")) && sub.includes("max")) _vcmpSetMax(temps, "gpu" + gi + "_vram", fv);
+        else if ((sub.includes("temp_core") || sub.includes("temp_max")) && !sub.includes("limit")) _vcmpSetMax(temps, "gpu" + gi + "_core", fv);
+        else if (sub.includes("power_moy") || sub.includes("power_avg")) _vcmpSetMax(powers, "gpu" + gi + "_power", fv);
+        return;
+      }}
+      let mc = kl.match(/^cpu(\\d+)_temp(?:_max)?(?:_c)?$/);
+      if (mc) _vcmpSetMax(temps, "cpu" + mc[1], fv);
+      else if (["cpu_temp_max_c", "cpu_temp_max", "package_temp_max_c"].includes(kl)) _vcmpSetMax(temps, "cpu", fv);
+      else if (["disk_temp_max_c", "ssd_temp_max_c", "hdd_temp_max_c"].includes(kl)) _vcmpSetMax(temps, "disk_max", fv);
+      else if (["cpu_power_moy_w", "cpu_power_avg_w", "power_moy_w"].includes(kl)) _vcmpSetMax(powers, "cpu_power", fv);
+    }});
+
+    if (m.inventory_diff && Array.isArray(m.inventory_diff.findings)) {{
+      m.inventory_diff.findings.forEach(fi => {{
+        if (!fi || typeof fi !== "object") return;
+        const lvl = String(fi.level || "").toLowerCase();
+        if (lvl === "fail") {{ invFail++; addFault("if_" + String(fi.label || ""), String(fi.label || "anomalie inventaire")); }}
+        else if (lvl === "warn") invWarn++;
+      }});
+    }}
+  }});
+
+  if (payload.inventory_campaign && Array.isArray(payload.inventory_campaign.findings)) {{
+    payload.inventory_campaign.findings.forEach(fi => {{
+      if (!fi || typeof fi !== "object") return;
+      const lvl = String(fi.level || "").toLowerCase();
+      const lbl = String(fi.label || "anomalie inventaire");
+      if (lvl === "fail" && !seenFault["if_" + lbl]) {{ invFail++; addFault("if_" + lbl, lbl); }}
+      else if (lvl === "warn") invWarn++;
+    }});
+  }}
+
+  let crit = failed + critHw + (nicErr > 0 ? 1 : 0) + invFail;
+  const warn = warnHw + invWarn;
+  const vObj = (payload.verdict && typeof payload.verdict === "object") ? payload.verdict : {{}};
+  const vStatus = String(vObj.status || "").toUpperCase();
+  if (vStatus === "FAIL" && crit === 0) {{ crit = 1; addFault("vfail", "verdict global NON CONFORME"); }}
+  const bios = snap.bios;
+  const biosVer = (bios && typeof bios === "object") ? String(bios.version || bios.bios_version || "") : String(bios || "");
+  const cpuS = snap.cpu;
+  const cpuModel = (cpuS && typeof cpuS === "object") ? String(cpuS.modele || cpuS.model || cpuS.name || "") : String(cpuS || "");
+  let gpuDrv = "";
+  const gl = snap.gpus || snap.gpu;
+  if (Array.isArray(gl)) {{ for (const g of gl) {{ if (g && typeof g === "object" && (g.pilote || g.driver || g.driver_version)) {{ gpuDrv = String(g.pilote || g.driver || g.driver_version); break; }} }} }}
+
+  return {{
+    name,
+    color: color || "#ff6600",
+    benchCount: results.length,
+    okCount,
+    verdictLabel: String(vObj.label || (crit > 0 ? "NON CONFORME" : ((throttle > 0 || warn > 0) ? "À VÉRIFIER" : (okCount > 0 ? "CONFORME" : "NON ÉVALUÉ")))),
+    criticalErrors: crit,
+    warningErrors: warn,
+    throttleEvents: throttle,
+    faultDetails,
+    temps,
+    powers,
+    context: {{
+      ambient_temp: String(meta.ambient_temp || "").trim(),
+      fan_speed: String(meta.fan_speed || "").trim(),
+      chassis_cover: String(meta.chassis_cover || "").trim(),
+      hw_changes: String(meta.hw_changes || "").trim(),
+      model: String(meta.model || "").trim(),
+      board_product: String(meta.board_product || "").trim(),
+      bios: biosVer.trim(),
+      cpu_model: cpuModel.trim(),
+      gpu_driver: gpuDrv.trim(),
+    }},
+  }};
+}}
+
+function renderViewerSingleConclusion(payload, fallbackName) {{
+  if (!payload || typeof payload !== "object") return "";
+  const s = viewerSummarizePayload(payload, fallbackName);
+  let text = "";
+  let cls = "p-muted", icon = "ℹ";
+  if (s.criticalErrors > 0) {{
+    cls = "p-bad"; icon = "⛔";
+    text = "Essai « " + s.name + " » : NON FIABLE (" + s.criticalErrors + " erreur(s) / anomalie(s)" + (s.faultDetails.length ? " : " + s.faultDetails.slice(0, 3).join(", ") : "") + ").";
+  }} else if (s.throttleEvents > 0 || s.warningErrors > 0) {{
+    cls = "p-warn"; icon = "⚠";
+    const bits = [];
+    if (s.throttleEvents > 0) bits.push(s.throttleEvents + " throttling");
+    if (s.warningErrors > 0) bits.push(s.warningErrors + " avertissement(s)");
+    text = "Essai « " + s.name + " » : À VÉRIFIER (" + bits.join(", ") + ").";
+  }} else if (s.okCount > 0) {{
+    cls = "p-ok"; icon = "✓";
+    text = "Essai « " + s.name + " » : STABLE — " + s.okCount + "/" + s.benchCount + " test(s) OK, 0 erreur, 0 throttling.";
+  }} else {{
+    return "";
+  }}
+  const tKeys = Object.keys(s.temps).sort((a, b) => _vcmpSensorPriority(a) - _vcmpSensorPriority(b) || a.localeCompare(b));
+  if (tKeys.length) {{
+    text += " Temp. max : " + tKeys.slice(0, 4).map(k => _vcmpSensorLabel(k) + " " + _vcmpFmtNum(s.temps[k]) + " °C").join(", ") + ".";
+  }}
+  return '<div style="margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:rgba(255,255,255,0.03);font-size:12px">'
+    + '<span class="pill ' + cls + '" style="margin-right:6px">' + icon + ' Conclusion</span>'
+    + esc(text) + '</div>';
+}}
+
+function _vcmpMeanDelta(a, b) {{
+  const common = Object.keys(a.temps).filter(k => k in b.temps);
+  if (!common.length) return {{ avg: null, common: [] }};
+  return {{ avg: common.reduce((acc, k) => acc + (a.temps[k] - b.temps[k]), 0) / common.length, common }};
+}}
+
+function renderCompareConclusionPanel() {{
+  const card = document.getElementById("cmpConclusionCard");
+  if (!card) return;
+  if (COMPARE_SOURCES.length < 2) {{
+    card.classList.add("hidden");
+    card.innerHTML = "";
+    return;
+  }}
+  card.classList.remove("hidden");
+  const sums = COMPARE_SOURCES.map(src => viewerSummarizePayload(src.payload, src.customName || src.label, src.color));
+  const ref = sums[0];
+  const ranking = sums.slice().sort((a, b) => {{
+    if (a.criticalErrors !== b.criticalErrors) return a.criticalErrors - b.criticalErrors;
+    if (a.throttleEvents !== b.throttleEvents) return a.throttleEvents - b.throttleEvents;
+    if (a.warningErrors !== b.warningErrors) return a.warningErrors - b.warningErrors;
+    const da = _vcmpMeanDelta(a, ref).avg, db = _vcmpMeanDelta(b, ref).avg;
+    const va = da !== null ? da : (Object.values(a.temps).length ? Object.values(a.temps).reduce((x, y) => x + y, 0) / Object.values(a.temps).length : 999);
+    const vb = db !== null ? db : (Object.values(b.temps).length ? Object.values(b.temps).reduce((x, y) => x + y, 0) / Object.values(b.temps).length : 999);
+    if (Math.abs(va - vb) > 0.01) return va - vb;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  }});
+  const winner = ranking[0], runnerUp = ranking[1];
+  let tied = false, reason = "";
+  if (winner.criticalErrors !== runnerUp.criticalErrors) reason = "fiabilité";
+  else if (winner.throttleEvents !== runnerUp.throttleEvents) reason = "throttling";
+  else if (winner.warningErrors !== runnerUp.warningErrors) reason = "avertissements";
+  else {{
+    const md = _vcmpMeanDelta(winner, runnerUp);
+    if (md.avg !== null && md.common.length) {{
+      const maxAbs = Math.max(...md.common.map(k => Math.abs(winner.temps[k] - runnerUp.temps[k])));
+      if (Math.abs(md.avg) >= VCMP_NEUTRAL_TEMP_C || maxAbs >= VCMP_NEUTRAL_TEMP_C * 1.5) {{
+        if (Math.abs(md.avg) > 0.5) reason = "température";
+        else tied = true;
+      }} else tied = true;
+    }} else tied = true;
+  }}
+
+  const base = (ranking.length === 2 && winner === ref) ? runnerUp : (winner === ref ? runnerUp : ref);
+  const tKeys = Array.from(new Set(Object.keys(winner.temps).concat(Object.keys(base.temps)))).sort((a, b) => _vcmpSensorPriority(a) - _vcmpSensorPriority(b) || a.localeCompare(b));
+  const tDeltas = tKeys.map(k => {{
+    const va = (k in winner.temps) ? winner.temps[k] : null;
+    const vb = (k in base.temps) ? base.temps[k] : null;
+    const d = (va !== null && vb !== null) ? (va - vb) : null;
+    const st = d === null ? "na" : (d <= -VCMP_NEUTRAL_TEMP_C ? "better" : (d >= VCMP_NEUTRAL_TEMP_C ? "worse" : "neutral"));
+    return {{ label: _vcmpSensorLabel(k), va, vb, d, st }};
+  }}).filter(x => x.d !== null);
+
+  const bits = [];
+  if (!tied) {{
+    if (reason === "fiabilité") bits.push(winner.criticalErrors + " erreur(s) vs " + runnerUp.criticalErrors + " pour « " + runnerUp.name + " »");
+    else if (reason === "throttling") bits.push(winner.throttleEvents + " throttling vs " + runnerUp.throttleEvents + " pour « " + runnerUp.name + " »");
+    else if (reason === "avertissements") bits.push(winner.warningErrors + " avertissement(s) vs " + runnerUp.warningErrors + " pour « " + runnerUp.name + " »");
+    tDeltas.filter(x => x.st === "better" || x.st === "worse").slice(0, 4).forEach(x => bits.push(_vcmpFmtDelta(x.d, "°C") + " sur " + x.label));
+    if (winner.criticalErrors === 0) bits.push("0 erreur");
+    if (winner.throttleEvents === 0) bits.push("0 throttling");
+  }}
+  const headline = tied
+    ? "Essais équivalents entre « " + winner.name + " » et « " + runnerUp.name + " » (écarts thermiques < " + _vcmpFmtNum(VCMP_NEUTRAL_TEMP_C) + " °C, même fiabilité)."
+    : "Meilleur essai : " + winner.name + " (vs " + runnerUp.name + ")" + (bits.length ? " — " + bits.join(", ") : "") + ".";
+
+  const warns = [];
+  const amb = sums.filter(s => s.context.ambient_temp).map(s => ({{ n: s.name, raw: s.context.ambient_temp, num: _vcmpToNum(s.context.ambient_temp) }}));
+  if (amb.length >= 2) {{
+    const nums = amb.filter(x => x.num !== null).map(x => x.num);
+    if (nums.length >= 2 && (Math.max(...nums) - Math.min(...nums)) > VCMP_AMBIENT_WARN_C) {{
+      warns.push("Température ambiante différente (> " + VCMP_AMBIENT_WARN_C + " °C) : " + amb.map(x => x.n + " (" + x.raw + ")").join(" vs ") + ".");
+    }}
+  }}
+  [["fan_speed", "Ventilation différente"], ["chassis_cover", "État du capot châssis différent"], ["model", "Modèle de serveur différent"], ["board_product", "Carte mère différente"], ["bios", "Version BIOS différente"], ["cpu_model", "Modèle CPU différent"], ["gpu_driver", "Pilote GPU différent"]].forEach(([fld, ttl]) => {{
+    const vals = sums.filter(s => s.context[fld]).map(s => ({{ n: s.name, v: s.context[fld] }}));
+    if (new Set(vals.map(x => x.v.toLowerCase())).size > 1) warns.push(ttl + " : " + vals.map(x => x.n + " (« " + x.v + " »)").join(" vs ") + ".");
+  }});
+
+  let html = '<h3 style="margin:0 0 8px">' + (tied ? "⚖ Essais équivalents" : "🏆 Conclusion comparative : Qui est mieux ?") + '</h3>';
+  html += '<p style="margin:0 0 10px;line-height:1.5">' + esc(headline) + '</p>';
+  if (warns.length) {{
+    html += '<div style="margin:8px 0 12px;padding:9px 12px;border-radius:8px;border:1px solid #f59e0b;background:rgba(245,158,11,0.1)"><b>⚠ Avertissements de contexte</b><ul style="margin:6px 0 0 18px">' + warns.map(w => '<li>' + esc(w) + '</li>').join("") + '</ul></div>';
+  }}
+  html += '<table><thead><tr><th>Rang</th><th>Essai</th><th>Verdict</th><th>Erreurs</th><th>Throttling</th><th>Modifs matériel</th></tr></thead><tbody>';
+  ranking.forEach((s, i) => {{
+    const pcls = s.criticalErrors > 0 ? "p-bad" : (s.throttleEvents > 0 ? "p-warn" : "p-ok");
+    const medal = tied ? (i + 1) + "." : (i === 0 ? "🥇" : (i === 1 ? "🥈" : (i + 1) + "."));
+    html += '<tr><td><b>' + medal + '</b></td><td><span style="display:inline-block;width:10px;height:10px;border-radius:999px;background:' + esc(s.color) + ';margin-right:6px"></span><b>' + esc(s.name) + '</b></td><td><span class="pill ' + pcls + '">' + esc(s.verdictLabel) + '</span></td><td>' + s.criticalErrors + '</td><td>' + s.throttleEvents + '</td><td>' + esc(s.context.hw_changes || "—") + '</td></tr>';
+  }});
+  html += '</tbody></table>';
+  if (tDeltas.length) {{
+    html += '<p style="margin:12px 0 6px;color:var(--muted);font-size:12px">Écarts thermiques : <b>' + esc(winner.name) + '</b> vs <b>' + esc(base.name) + '</b> (zone neutre &lt; ' + _vcmpFmtNum(VCMP_NEUTRAL_TEMP_C) + ' °C)</p>';
+    html += '<table><thead><tr><th>Capteur</th><th>' + esc(winner.name) + '</th><th>' + esc(base.name) + '</th><th>Écart (ΔT)</th></tr></thead><tbody>';
+    tDeltas.forEach(x => {{
+      const pcls = x.st === "better" ? "p-ok" : (x.st === "worse" ? "p-bad" : "p-muted");
+      const tag = x.st === "better" ? "plus froid" : (x.st === "worse" ? "plus chaud" : "équivalent");
+      html += '<tr><td>' + esc(x.label) + '</td><td>' + _vcmpFmtNum(x.va) + ' °C</td><td>' + _vcmpFmtNum(x.vb) + ' °C</td><td><span class="pill ' + pcls + '">' + esc(_vcmpFmtDelta(x.d, "°C")) + '</span> <small style="color:var(--muted)">' + tag + '</small></td></tr>';
+    }});
+    html += '</tbody></table>';
+  }}
+  card.innerHTML = html;
 }}
 
 function renderCompareSummary() {{
