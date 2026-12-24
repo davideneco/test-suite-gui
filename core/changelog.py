@@ -2,6 +2,10 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.45 — menu latéral entièrement replié par défaut au lancement :</b> "
+    "tous les groupes et sous-groupes du panneau de gauche (<i>CPU + RAM</i>, <i>Stockage</i>, <i>GPU</i>, <i>Réseau</i>, <i>Diagnostic</i>, <i>Rapports</i>) "
+    "démarrent désormais <b>fermés</b> à l’ouverture de BenchSuite (<tt>main.py</tt>), sans dépendre d’un ancien état mémorisé. "
+    "Ils s’ouvrent d’un clic (ou automatiquement lors d’une recherche <tt>Ctrl+F</tt>).",
     "<b>Version 1.0.44 — nommage des fichiers exportés, fiche R&amp;D auto-sauvegardée, détection DMI + IPMI FRU &amp; modifications physiques :</b> "
     "(1) <b>Fichiers nommés selon votre essai :</b> tous les exports (CSV, JSON, PDF, HTML, <tt>_dmesg.txt</tt> et HTML téléchargé modifié) portent désormais le nom système saisi (<tt>&lt;nom_système&gt;_AAAAMMJJ_HHMMSS.*</tt>) avec un horodatage commun ; "
     "<tt>core/fleet.py</tt> et <tt>windows_viewer/benchsuite_viewer.py</tt> restent compatibles avec les anciens et nouveaux noms. "

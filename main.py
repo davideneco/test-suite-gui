@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.44"
+VERSION    = "1.0.45"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -3013,11 +3013,10 @@ class BenchWindow(Adw.ApplicationWindow):
         inner.append(b)
         self._nav_loose = [(b, "séquence automatique enchaîner parallèle")]
 
-        # Par défaut, la performance GPU est repliée (chauffe / stabilité / erreurs d'abord, AGENTS.md §1 bis)
-        collapsed = set(theme.get_setting("nav_collapsed", ["GPU › Performance"]) or [])
-
+        # Tous les groupes et sous-groupes démarrent repliés à chaque lancement pour un menu latéral compact.
+        # L'utilisateur les ouvre à la demande (ou automatiquement via la recherche Ctrl+F).
         def add_group(title, color="#8c8c8c", icon="", key=""):
-            """Crée un groupe repliable (état mémorisé) et retourne (conteneur, entrées, libellé de compteur)."""
+            """Crée un groupe repliable (fermé par défaut au lancement) et retourne (conteneur, entrées, libellé de compteur)."""
             key = key or title
             hdr = Gtk.Button()
             hdr.add_css_class("sidebar-group")
@@ -3030,14 +3029,12 @@ class BenchWindow(Adw.ApplicationWindow):
             body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             rev = Gtk.Revealer(); rev.set_child(body)
             rev.set_transition_duration(120)
-            rev.set_reveal_child(key not in collapsed)
-            arrow.set_text("▾" if rev.get_reveal_child() else "▸")
+            rev.set_reveal_child(False)
+            arrow.set_text("▸")
 
-            def toggle(_b, rev=rev, arrow=arrow, key=key):
+            def toggle(_b, rev=rev, arrow=arrow):
                 rev.set_reveal_child(not rev.get_reveal_child())
                 arrow.set_text("▾" if rev.get_reveal_child() else "▸")
-                (collapsed.discard if rev.get_reveal_child() else collapsed.add)(key)
-                theme.set_setting("nav_collapsed", sorted(collapsed))
             hdr.connect("clicked", toggle)
             inner.append(hdr); inner.append(rev)
             group = (hdr, rev, [])
@@ -3045,7 +3042,7 @@ class BenchWindow(Adw.ApplicationWindow):
             return body, group[2], count
 
         def add_subgroup(parent, title, key):
-            """Sous-groupe repliable à l'intérieur d'un groupe (ex. GPU › Performance), état mémorisé comme les groupes."""
+            """Sous-groupe repliable à l'intérieur d'un groupe (fermé par défaut au lancement)."""
             hdr = Gtk.Button()
             hdr.add_css_class("sidebar-subgroup")
             hl = Gtk.Label(label=title); hl.set_halign(Gtk.Align.START); hl.set_hexpand(True)
@@ -3055,14 +3052,12 @@ class BenchWindow(Adw.ApplicationWindow):
             hdr.set_child(hb)
             sub_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             rev = Gtk.Revealer(); rev.set_child(sub_body); rev.set_transition_duration(120)
-            rev.set_reveal_child(key not in collapsed)
-            arrow.set_text("▾" if rev.get_reveal_child() else "▸")
+            rev.set_reveal_child(False)
+            arrow.set_text("▸")
 
-            def toggle(_b, rev=rev, arrow=arrow, key=key):
+            def toggle(_b, rev=rev, arrow=arrow):
                 rev.set_reveal_child(not rev.get_reveal_child())
                 arrow.set_text("▾" if rev.get_reveal_child() else "▸")
-                (collapsed.discard if rev.get_reveal_child() else collapsed.add)(key)
-                theme.set_setting("nav_collapsed", sorted(collapsed))
             hdr.connect("clicked", toggle)
             parent.append(hdr); parent.append(rev)
             group = (hdr, rev, [])
