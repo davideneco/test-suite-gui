@@ -27,6 +27,7 @@ from exporters.common import (
     _system_sections,
     _ts,
     compact_raw_output,
+    format_report_file_stem,
     unique_result_names,
 )
 
@@ -134,6 +135,25 @@ def _report_summary_html(summary_text: str = "") -> str:
         '</div>'
         '<div class="note-editor report-summary-editor" id="reportSummaryEditor" contenteditable="true" '
         'data-placeholder="Indiquez ici si le test est concluant (conforme / anomalies observées, actions menées, conclusion…)">'
+        f'{safe}</div>'
+        '</div>'
+    )
+
+
+def _hw_changes_html(hw_changes: str = "") -> str:
+    """Bloc éditable « Modifications physiques / Configuration » (pâte, pad, capot, déflecteur…)."""
+    safe = _html.escape(hw_changes or "")
+    return (
+        '<div class="card report-summary-card" id="hwChangesBox">'
+        '<div class="note-head" style="margin-bottom:8px;flex-wrap:wrap">'
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+        '<h2 style="margin:0">🔧 Modifications physiques / Notes matériel</h2>'
+        '<span class="muted no-print" id="hwChangesStatus"></span>'
+        '</div>'
+        '<span class="muted no-print">Ce que le logiciel ne détecte pas (pâte/pad thermique, déflecteur, riser…)</span>'
+        '</div>'
+        '<div class="note-editor report-summary-editor" id="hwChangesEditor" contenteditable="true" '
+        'data-placeholder="Ex. changement pâte CPU0, ajout pad GPU 3 mm, déflecteur PCIe slot 2…">'
         f'{safe}</div>'
         '</div>'
     )
@@ -457,10 +477,10 @@ def _chart_scripts_html() -> str:
 
 
 def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict = None,
-                system_info_data: dict = None) -> str:
+                system_info_data: dict = None, dt=None) -> str:
     results = unique_result_names(results)
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"benchsuite_report_{_ts()}.html")
+    path = os.path.join(out_dir, f"{format_report_file_stem(report_meta, dt)}.html")
     payload = _report_payload(results, report_meta, system_info_data)
 
     # Audit matériel et alertes dédupliquées (ou reprises telles quelles si fournies par un ré-export)
@@ -1775,8 +1795,9 @@ function initVerdictAndAlerts(){
 }
 function currentNoteMap(){const out={};document.querySelectorAll('[data-note-index]').forEach(el=>{out[el.dataset.noteIndex]=readEditorText(el)});return out}
 function applyNoteMap(notes){document.querySelectorAll('[data-note-index]').forEach(el=>{const i=+el.dataset.noteIndex;if(notes&&Object.prototype.hasOwnProperty.call(notes,i))writeEditorText(el,notes[i]||'');if(payload.results&&payload.results[i])payload.results[i].notes=readEditorText(el)})}
-function bindNoteEditors(){let stored={};try{stored=JSON.parse(localStorage.getItem(NOTE_STORAGE_KEY)||'{}')}catch(e){stored={}};applyNoteMap(stored);try{const savedSummary=localStorage.getItem(SUMMARY_STORAGE_KEY);if(savedSummary!==null)applyReportSummary(savedSummary)}catch(e){}const sumEd=document.getElementById('reportSummaryEditor');if(sumEd){sumEd.addEventListener('input',()=>{payload.report_summary=readEditorText(sumEd);try{localStorage.setItem(SUMMARY_STORAGE_KEY,payload.report_summary)}catch(e){}const st=document.getElementById('reportSummaryStatus');if(st)st.textContent=hasSummaryEdit()?'· Modifiée (non enregistrée dans le fichier)':'';updateJsonDump()})}document.querySelectorAll('[data-note-index]').forEach(el=>{el.addEventListener('input',()=>{const i=+el.dataset.noteIndex;if(payload.results&&payload.results[i])payload.results[i].notes=readEditorText(el);try{localStorage.setItem(NOTE_STORAGE_KEY,JSON.stringify(currentNoteMap()))}catch(e){}updateJsonDump()})});updateJsonDump()}
-function downloadHtmlWithNotes(){applyNoteMap(currentNoteMap());const sumEd=document.getElementById('reportSummaryEditor');if(sumEd)payload.report_summary=readEditorText(sumEd);const exportPayload=JSON.parse(JSON.stringify(payload));if(hasAnyVerdictOrAlertEdits())exportPayload.verdict_edit_ts=Date.now();if(hasSummaryEdit())exportPayload.summary_edit_ts=Date.now();const doc=document.documentElement.cloneNode(true),payloadEl=doc.querySelector('#payload');if(payloadEl)payloadEl.textContent=JSON.stringify(exportPayload).replace(/<\//g,'<\\/');const docSumEd=doc.querySelector('#reportSummaryEditor');if(docSumEd)writeEditorText(docSumEd,exportPayload.report_summary||'');const docSumSt=doc.querySelector('#reportSummaryStatus');if(docSumSt)docSumSt.textContent='';const mf=doc.querySelector('#manualConformeForm');if(mf)mf.style.display='none';const srp=doc.querySelector('#seriesRenamePanel');if(srp){srp.style.display='none';srp.innerHTML=''}doc.querySelectorAll('[data-os]').forEach(el=>{el.setAttribute('style',el.dataset.os);el.removeAttribute('data-os')});doc.querySelectorAll('[data-note-index]').forEach(el=>{const i=+el.dataset.noteIndex;writeEditorText(el,(exportPayload.results&&exportPayload.results[i]&&exportPayload.results[i].notes)||'')});const blob=new Blob(['<!DOCTYPE html>\n'+doc.outerHTML],{type:'text/html;charset=utf-8'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=(hasAnyVerdictOrAlertEdits()||hasSummaryEdit())?'benchsuite_report_modifie.html':'benchsuite_report_notes.html';document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},0);const btn=document.getElementById('downloadEditedHtml');if(btn){const orig=btn.textContent;btn.textContent='✅ HTML enregistré';setTimeout(()=>{btn.textContent=orig},2000)}}
+function safeFileSlug(s){return String(s||'').trim().replace(/[^A-Za-z0-9_.-]+/g,'_').replace(/^[._-]+|[._-]+$/g,'').slice(0,60)||'benchsuite_report'}
+function bindNoteEditors(){let stored={};try{stored=JSON.parse(localStorage.getItem(NOTE_STORAGE_KEY)||'{}')}catch(e){stored={}};applyNoteMap(stored);try{const savedSummary=localStorage.getItem(SUMMARY_STORAGE_KEY);if(savedSummary!==null)applyReportSummary(savedSummary)}catch(e){}const sumEd=document.getElementById('reportSummaryEditor');if(sumEd){sumEd.addEventListener('input',()=>{payload.report_summary=readEditorText(sumEd);try{localStorage.setItem(SUMMARY_STORAGE_KEY,payload.report_summary)}catch(e){}const st=document.getElementById('reportSummaryStatus');if(st)st.textContent=hasSummaryEdit()?'· Modifiée (non enregistrée dans le fichier)':'';updateJsonDump()})}const hwEd=document.getElementById('hwChangesEditor');const HW_KEY=SUMMARY_STORAGE_KEY+'_hw';if(hwEd){try{const savedHw=localStorage.getItem(HW_KEY);if(savedHw!==null){writeEditorText(hwEd,savedHw);if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=savedHw}}catch(e){}hwEd.addEventListener('input',()=>{if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=readEditorText(hwEd);try{localStorage.setItem(HW_KEY,payload.metadata.hw_changes)}catch(e){}const st=document.getElementById('hwChangesStatus');if(st)st.textContent='· Modifiée (non enregistrée dans le fichier)';updateJsonDump()})}document.querySelectorAll('[data-note-index]').forEach(el=>{el.addEventListener('input',()=>{const i=+el.dataset.noteIndex;if(payload.results&&payload.results[i])payload.results[i].notes=readEditorText(el);try{localStorage.setItem(NOTE_STORAGE_KEY,JSON.stringify(currentNoteMap()))}catch(e){}updateJsonDump()})});updateJsonDump()}
+function downloadHtmlWithNotes(){applyNoteMap(currentNoteMap());const sumEd=document.getElementById('reportSummaryEditor');if(sumEd)payload.report_summary=readEditorText(sumEd);const hwEd=document.getElementById('hwChangesEditor');if(hwEd){if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=readEditorText(hwEd)}const exportPayload=JSON.parse(JSON.stringify(payload));if(hasAnyVerdictOrAlertEdits())exportPayload.verdict_edit_ts=Date.now();if(hasSummaryEdit())exportPayload.summary_edit_ts=Date.now();const doc=document.documentElement.cloneNode(true),payloadEl=doc.querySelector('#payload');if(payloadEl)payloadEl.textContent=JSON.stringify(exportPayload).replace(/<\//g,'<\\/');const docSumEd=doc.querySelector('#reportSummaryEditor');if(docSumEd)writeEditorText(docSumEd,exportPayload.report_summary||'');const docSumSt=doc.querySelector('#reportSummaryStatus');if(docSumSt)docSumSt.textContent='';const docHwEd=doc.querySelector('#hwChangesEditor');if(docHwEd)writeEditorText(docHwEd,(exportPayload.metadata&&exportPayload.metadata.hw_changes)||'');const docHwSt=doc.querySelector('#hwChangesStatus');if(docHwSt)docHwSt.textContent='';const mf=doc.querySelector('#manualConformeForm');if(mf)mf.style.display='none';const srp=doc.querySelector('#seriesRenamePanel');if(srp){srp.style.display='none';srp.innerHTML=''}doc.querySelectorAll('[data-os]').forEach(el=>{el.setAttribute('style',el.dataset.os);el.removeAttribute('data-os')});doc.querySelectorAll('[data-note-index]').forEach(el=>{const i=+el.dataset.noteIndex;writeEditorText(el,(exportPayload.results&&exportPayload.results[i]&&exportPayload.results[i].notes)||'')});const blob=new Blob(['<!DOCTYPE html>\n'+doc.outerHTML],{type:'text/html;charset=utf-8'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);const baseSlug=safeFileSlug((exportPayload.metadata&&exportPayload.metadata.system_name)||(exportPayload.system&&exportPayload.system.name));a.download=(hasAnyVerdictOrAlertEdits()||hasSummaryEdit()||!!hwEd)?(baseSlug+'_modifie.html'):(baseSlug+'_notes.html');document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},0);const btn=document.getElementById('downloadEditedHtml');if(btn){const orig=btn.textContent;btn.textContent='✅ HTML enregistré';setTimeout(()=>{btn.textContent=orig},2000)}}
 document.getElementById('downloadEditedHtml')?.addEventListener('click',downloadHtmlWithNotes);
 const HAS_CHART=typeof Chart!=='undefined';
 const COLORS=['#ff6600','#ff8c00','#ffb366','#4caf50','#2196f3','#a855f7','#f38ba8','#22d3ee','#f59e0b','#e879f9','#60a5fa','#34d399'];
@@ -2281,8 +2302,14 @@ benchOptions();compareBenchOptions();renderCompareReportControls();bindNoteEdito
     meta_info = payload.get("metadata", {})
     if meta_info.get("model"):
         meta_html += f"· Modèle : <b>{_html.escape(meta_info['model'])}</b> "
+    if meta_info.get("board_product"):
+        meta_html += f"· CM : <b>{_html.escape(meta_info['board_product'])}</b> "
     if meta_info.get("serial"):
-        meta_html += f"· N° de série : <b>{_html.escape(meta_info['serial'])}</b> "
+        meta_html += f"· S/N sys : <b>{_html.escape(meta_info['serial'])}</b> "
+    if meta_info.get("chassis_serial"):
+        meta_html += f"· S/N châssis : <b>{_html.escape(meta_info['chassis_serial'])}</b> "
+    if meta_info.get("board_serial"):
+        meta_html += f"· S/N CM : <b>{_html.escape(meta_info['board_serial'])}</b> "
     if meta_info.get("order_no"):
         meta_html += f"· Commande : <b>{_html.escape(meta_info['order_no'])}</b> "
     if meta_info.get("operator"):
@@ -2293,13 +2320,15 @@ benchOptions();compareBenchOptions();renderCompareReportControls();bindNoteEdito
         meta_html += f"· T. ambiante : <b>{_html.escape(meta_info['ambient_temp'])}</b> "
     if meta_info.get("fan_speed"):
         meta_html += f"· Ventilation : <b>{_html.escape(meta_info['fan_speed'])}</b> "
+    if meta_info.get("chassis_cover"):
+        meta_html += f"· Capot : <b>{_html.escape(meta_info['chassis_cover'])}</b> "
 
     html_template = _add_light_theme(html_template)
     html_doc = (html_template
         .replace("%%TITLE%%", _html.escape(payload["system"]["name"]))
         .replace("%%CHART_SCRIPTS%%", _chart_scripts_html())
         .replace("%%DIAGNOSTIC_BOX%%", _verdict_html(payload.get("verdict")) + diagnostic_html)
-        .replace("%%REPORT_SUMMARY_BOX%%", _report_summary_html(html_payload.get("report_summary", "")))
+        .replace("%%REPORT_SUMMARY_BOX%%", _report_summary_html(html_payload.get("report_summary", "")) + _hw_changes_html(meta_info.get("hw_changes", "")))
         .replace("%%DEFAULT_THEME%%", _default_theme())
         .replace("%%PAYLOAD%%", data_json)
         .replace("%%SYSTEM%%", _html.escape(payload["system"]["name"]))

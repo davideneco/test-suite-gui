@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.43"
+VERSION    = "1.0.44"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -1804,92 +1804,186 @@ class ResultsPage(Gtk.Box):
         self._build()
 
     def _build(self):
+        self._autosave_timer_id = None
+        self._loading_meta = True
+        self._prev_meta = None
+
+        # ── 1. Barre d'actions fixe en haut ──
         top = Gtk.Box(spacing=8)
         hdr = Gtk.Label()
-        hdr.set_markup('<span weight="bold" size="large">Resultats — session courante</span>')
+        hdr.set_markup('<span weight="bold" size="large">Résultats — session courante</span>')
         hdr.set_hexpand(True); hdr.set_halign(Gtk.Align.START)
-
-        meta = load_report_meta()
-        
-        name_box = Gtk.Grid(row_spacing=6, column_spacing=12)
-        name_box.set_margin_bottom(12)
-        
-        # Row 0
-        name_box.attach(Gtk.Label(label="Nom système :", halign=Gtk.Align.END), 0, 0, 1, 1)
-        self._system_name_entry = Gtk.Entry(placeholder_text="Ex: RACK01-NODE03", width_chars=20)
-        self._system_name_entry.set_text(meta.get("system_name", ""))
-        name_box.attach(self._system_name_entry, 1, 0, 1, 1)
-        
-        name_box.attach(Gtk.Label(label="Opérateur :", halign=Gtk.Align.END), 2, 0, 1, 1)
-        self._operator_entry = Gtk.Entry(placeholder_text="Ex: John Doe", width_chars=15)
-        self._operator_entry.set_text(meta.get("operator", ""))
-        name_box.attach(self._operator_entry, 3, 0, 1, 1)
-        
-        # Row 1
-        name_box.attach(Gtk.Label(label="Temp. ambiante :", halign=Gtk.Align.END), 0, 1, 1, 1)
-        self._ambient_temp_entry = Gtk.Entry(placeholder_text="Ex: 24°C", width_chars=20)
-        self._ambient_temp_entry.set_text(meta.get("ambient_temp", ""))
-        name_box.attach(self._ambient_temp_entry, 1, 1, 1, 1)
-        
-        name_box.attach(Gtk.Label(label="Ventilation :", halign=Gtk.Align.END), 2, 1, 1, 1)
-        self._fan_speed_entry = Gtk.Entry(placeholder_text="Ex: Auto / 100%", width_chars=15)
-        self._fan_speed_entry.set_text(meta.get("fan_speed", ""))
-        name_box.attach(self._fan_speed_entry, 3, 1, 1, 1)
-        
-        # Row 2
-        name_box.attach(Gtk.Label(label="Client :", halign=Gtk.Align.END), 0, 2, 1, 1)
-        self._client_entry = Gtk.Entry(placeholder_text="Ex: Client X", width_chars=20)
-        self._client_entry.set_text(meta.get("client", ""))
-        name_box.attach(self._client_entry, 1, 2, 1, 1)
-
-        name_box.attach(Gtk.Label(label="N° de commande :", halign=Gtk.Align.END), 2, 2, 1, 1)
-        self._order_entry = Gtk.Entry(placeholder_text="Ex: CMD-1234", width_chars=15)
-        self._order_entry.set_text(meta.get("order_no", ""))
-        name_box.attach(self._order_entry, 3, 2, 1, 1)
-
-        # Row 3 : identité de la machine (détectable via DMI)
-        name_box.attach(Gtk.Label(label="N° de série :", halign=Gtk.Align.END), 0, 3, 1, 1)
-        self._serial_entry = Gtk.Entry(placeholder_text="Détecté via DMI (bouton)", width_chars=20)
-        self._serial_entry.set_text(meta.get("serial", ""))
-        name_box.attach(self._serial_entry, 1, 3, 1, 1)
-
-        name_box.attach(Gtk.Label(label="Modèle :", halign=Gtk.Align.END), 2, 3, 1, 1)
-        self._model_entry = Gtk.Entry(placeholder_text="Ex: Serveur 8 GPU", width_chars=15)
-        self._model_entry.set_text(meta.get("model", ""))
-        name_box.attach(self._model_entry, 3, 3, 1, 1)
-
-        btn_detect = Gtk.Button(label="Détecter série / modèle")
-        btn_detect.set_tooltip_text("Relit le n° de série et le modèle de la machine (DMI) et remplace les valeurs saisies")
-        btn_detect.add_css_class("btn-json")
-        btn_detect.set_halign(Gtk.Align.START)
-        btn_detect.connect("clicked", self._detect_identity)
-        name_box.attach(btn_detect, 0, 4, 2, 1)
-
-        btn_save_name = Gtk.Button(label="Sauver les métadonnées")
-        btn_save_name.add_css_class("btn-json")
-        btn_save_name.set_halign(Gtk.Align.START)
-        btn_save_name.connect("clicked", self._save_system_name)
-        name_box.attach(btn_save_name, 2, 4, 2, 1)
+        top.append(hdr)
 
         self._btns = {}
-        b = Gtk.Button(label="Exporter CSV + JSON + PDF + HTML")
-        b.add_css_class("btn-json"); b.set_sensitive(False)
+        b = Gtk.Button(label="💾 Exporter CSV + JSON + PDF + HTML")
+        b.add_css_class("btn-run"); b.set_sensitive(False)
         b.connect("clicked", self._export_all)
         self._btns["all"] = b
 
-        btn_clear = Gtk.Button(label="Vider")
-        btn_clear.connect("clicked", self._clear)
-
-        btn_delete = Gtk.Button(label="Supprimer le test sélectionné")
+        btn_delete = Gtk.Button(label="Supprimer la sélection")
         btn_delete.set_sensitive(False)
         btn_delete.connect("clicked", self._delete_selected)
         self._btns["delete"] = btn_delete
 
-        top.append(hdr)
-        top.append(name_box)
-        for b in self._btns.values(): top.append(b)
+        btn_clear = Gtk.Button(label="Vider")
+        btn_clear.connect("clicked", self._clear)
+
+        for btn in self._btns.values():
+            top.append(btn)
         top.append(btn_clear)
         self.append(top)
+
+        # ── 2. Carte pleine largeur « Informations & Configuration physique » ──
+        meta = load_report_meta()
+        meta_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        meta_card.add_css_class("install-card")
+        meta_card.set_margin_bottom(4)
+
+        mhdr = Gtk.Box(spacing=8)
+        mlbl = Gtk.Label()
+        mlbl.set_markup('<b>Informations du serveur &amp; variante du test</b> <span alpha="65%">(sauvegarde automatique — nomme aussi les fichiers exportés)</span>')
+        mlbl.set_halign(Gtk.Align.START); mlbl.set_hexpand(True)
+        self._meta_status_lbl = Gtk.Label()
+        self._meta_status_lbl.set_markup('<span foreground="#a6e3a1">✓ Enregistré</span>')
+        self._meta_status_lbl.set_halign(Gtk.Align.END)
+        mhdr.append(mlbl); mhdr.append(self._meta_status_lbl)
+        meta_card.append(mhdr)
+
+        grid = Gtk.Grid(row_spacing=8, column_spacing=14)
+        grid.set_hexpand(True)
+
+        def _make_entry(val, placeholder, tooltip=""):
+            e = Gtk.Entry(placeholder_text=placeholder, width_chars=28)
+            e.set_hexpand(True)
+            e.set_text(str(val or ""))
+            if tooltip:
+                e.set_tooltip_text(tooltip)
+            e.connect("changed", self._on_meta_changed)
+            return e
+
+        def _lbl(text):
+            l = Gtk.Label(label=text, halign=Gtk.Align.END)
+            return l
+
+        # Ligne 0
+        grid.attach(_lbl("Nom essai / système :"), 0, 0, 1, 1)
+        self._system_name_entry = _make_entry(
+            meta.get("system_name", ""),
+            "Ex : Proto_Pad_3mm ou RACK01-NODE03",
+            "Sert à nommer le dossier, les fichiers exportés et le titre du rapport",
+        )
+        grid.attach(self._system_name_entry, 1, 0, 1, 1)
+
+        grid.attach(_lbl("Opérateur :"), 2, 0, 1, 1)
+        self._operator_entry = _make_entry(meta.get("operator", ""), "Ex : David")
+        grid.attach(self._operator_entry, 3, 0, 1, 1)
+
+        # Ligne 1
+        grid.attach(_lbl("Client / Projet :"), 0, 1, 1, 1)
+        self._client_entry = _make_entry(meta.get("client", ""), "Ex : R&D P50010")
+        grid.attach(self._client_entry, 1, 1, 1, 1)
+
+        grid.attach(_lbl("N° de commande :"), 2, 1, 1, 1)
+        self._order_entry = _make_entry(meta.get("order_no", ""), "Ex : CMD-1234")
+        grid.attach(self._order_entry, 3, 1, 1, 1)
+
+        # Ligne 2 : Serveur & Carte mère
+        grid.attach(_lbl("Modèle / Serveur :"), 0, 2, 1, 1)
+        self._model_entry = _make_entry(meta.get("model", ""), "Détecté via DMI / IPMI FRU")
+        grid.attach(self._model_entry, 1, 2, 1, 1)
+
+        grid.attach(_lbl("Carte mère :"), 2, 2, 1, 1)
+        self._board_product_entry = _make_entry(meta.get("board_product", ""), "Modèle carte mère (DMI / FRU)")
+        grid.attach(self._board_product_entry, 3, 2, 1, 1)
+
+        # Ligne 3 : Numéros de série distincts
+        grid.attach(_lbl("N° série système :"), 0, 3, 1, 1)
+        self._serial_entry = _make_entry(meta.get("serial", ""), "S/N système (DMI / FRU)")
+        grid.attach(self._serial_entry, 1, 3, 1, 1)
+
+        grid.attach(_lbl("N° série châssis :"), 2, 3, 1, 1)
+        self._chassis_serial_entry = _make_entry(meta.get("chassis_serial", ""), "S/N châssis (DMI / FRU)")
+        grid.attach(self._chassis_serial_entry, 3, 3, 1, 1)
+
+        # Ligne 4 : S/N CM + Capot
+        grid.attach(_lbl("N° série carte mère :"), 0, 4, 1, 1)
+        self._board_serial_entry = _make_entry(meta.get("board_serial", ""), "S/N carte mère (DMI / FRU)")
+        grid.attach(self._board_serial_entry, 1, 4, 1, 1)
+
+        grid.attach(_lbl("Capot châssis :"), 2, 4, 1, 1)
+        self._cover_combo = Gtk.ComboBoxText()
+        self._cover_combo.set_hexpand(True)
+        self._cover_combo.append("", "Non précisé")
+        self._cover_combo.append("Fermé", "Fermé")
+        self._cover_combo.append("Ouvert", "Ouvert")
+        cur_cover = meta.get("chassis_cover", "")
+        self._cover_combo.set_active_id(cur_cover if cur_cover in ("", "Fermé", "Ouvert") else "")
+        self._cover_combo.connect("changed", self._on_meta_changed)
+        grid.attach(self._cover_combo, 3, 4, 1, 1)
+
+        # Ligne 5 : Environnement thermique
+        grid.attach(_lbl("Temp. ambiante :"), 0, 5, 1, 1)
+        self._ambient_temp_entry = _make_entry(meta.get("ambient_temp", ""), "Ex : 22 °C")
+        grid.attach(self._ambient_temp_entry, 1, 5, 1, 1)
+
+        grid.attach(_lbl("Ventilation :"), 2, 5, 1, 1)
+        self._fan_speed_entry = _make_entry(meta.get("fan_speed", ""), "Ex : Auto / 60 % / 100 %")
+        grid.attach(self._fan_speed_entry, 3, 5, 1, 1)
+
+        # Ligne 6 : Modifications physiques (pleine largeur)
+        grid.attach(_lbl("Modifications physiques :"), 0, 6, 1, 1)
+        self._hw_changes_buf = Gtk.TextBuffer()
+        self._hw_changes_buf.set_text(meta.get("hw_changes", ""))
+        self._hw_changes_buf.connect("changed", self._on_meta_changed)
+        hw_view = Gtk.TextView(buffer=self._hw_changes_buf)
+        hw_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        hw_view.add_css_class("log-view")
+        hw_view.set_tooltip_text("Changements matériels invisibles pour Linux : pâte/pad thermique, déflecteur, riser, position rack…")
+        hw_sc = Gtk.ScrolledWindow()
+        hw_sc.set_child(hw_view)
+        hw_sc.set_hexpand(True)
+        hw_sc.set_size_request(-1, 58)
+        grid.attach(hw_sc, 1, 6, 3, 1)
+
+        meta_card.append(grid)
+
+        # Ligne d'outils métadonnées
+        meta_actions = Gtk.Box(spacing=8)
+        btn_detect = Gtk.Button(label="🔍 Détecter serveur / séries (DMI + FRU)")
+        btn_detect.set_tooltip_text("Relit modèle, carte mère et numéros de série système/châssis/CM via DMI, dmidecode et IPMI FRU")
+        btn_detect.add_css_class("btn-json")
+        btn_detect.connect("clicked", lambda b: self._detect_identity(b, only_empty=False))
+        meta_actions.append(btn_detect)
+
+        self._btn_restore_meta = Gtk.Button(label="📋 Reprendre fiche précédente")
+        self._btn_restore_meta.set_sensitive(False)
+        self._btn_restore_meta.set_tooltip_text("Restaure les informations enregistrées juste avant la réinitialisation")
+        self._btn_restore_meta.add_css_class("btn-soft")
+        self._btn_restore_meta.connect("clicked", self._restore_prev_meta)
+        meta_actions.append(self._btn_restore_meta)
+
+        btn_new_srv = Gtk.Button(label="🆕 Nouveau serveur")
+        btn_new_srv.set_tooltip_text("Vide nom, modèle, séries, commande et modifications (conserve opérateur / client / ambiance / ventilation)")
+        btn_new_srv.add_css_class("btn-soft")
+        btn_new_srv.connect("clicked", self._reset_for_new_server)
+        meta_actions.append(btn_new_srv)
+
+        meta_actions.append(Gtk.Box(hexpand=True))
+
+        btn_save_name = Gtk.Button(label="💾 Enregistrer maintenant")
+        btn_save_name.add_css_class("btn-json")
+        btn_save_name.connect("clicked", self._save_system_name)
+        meta_actions.append(btn_save_name)
+
+        meta_card.append(meta_actions)
+        self.append(meta_card)
+
+        self._loading_meta = False
+
+        # Auto-détection silencieuse au démarrage uniquement si les champs machine sont vides
+        if not any(meta.get(k) for k in ("model", "serial", "chassis_serial", "board_serial")):
+            self._detect_identity(None, only_empty=True)
 
         self._selection = Gtk.SingleSelection(model=self._store)
         self._selection.connect("selection-changed", self._on_sel)
@@ -1942,49 +2036,185 @@ class ResultsPage(Gtk.Box):
 
     def _get_meta(self):
         try:
+            hw_start, hw_end = self._hw_changes_buf.get_bounds()
+            hw_text = self._hw_changes_buf.get_text(hw_start, hw_end, False).strip()
             return {
                 "system_name": self._system_name_entry.get_text().strip(),
                 "operator": self._operator_entry.get_text().strip(),
                 "client": self._client_entry.get_text().strip(),
                 "ambient_temp": self._ambient_temp_entry.get_text().strip(),
                 "fan_speed": self._fan_speed_entry.get_text().strip(),
+                "chassis_cover": self._cover_combo.get_active_id() or "",
                 "order_no": self._order_entry.get_text().strip(),
                 "serial": self._serial_entry.get_text().strip(),
+                "chassis_serial": self._chassis_serial_entry.get_text().strip(),
+                "board_serial": self._board_serial_entry.get_text().strip(),
+                "board_product": self._board_product_entry.get_text().strip(),
                 "model": self._model_entry.get_text().strip(),
+                "hw_changes": hw_text,
             }
         except Exception:
             return {}
 
-    def _detect_identity(self, _):
-        """Détecte modèle et n° de série (DMI) dans un thread, sans bloquer l'interface."""
+    def _apply_meta_to_form(self, meta: dict):
+        self._loading_meta = True
+        try:
+            self._system_name_entry.set_text(meta.get("system_name", ""))
+            self._operator_entry.set_text(meta.get("operator", ""))
+            self._client_entry.set_text(meta.get("client", ""))
+            self._ambient_temp_entry.set_text(meta.get("ambient_temp", ""))
+            self._fan_speed_entry.set_text(meta.get("fan_speed", ""))
+            self._order_entry.set_text(meta.get("order_no", ""))
+            self._serial_entry.set_text(meta.get("serial", ""))
+            self._chassis_serial_entry.set_text(meta.get("chassis_serial", ""))
+            self._board_serial_entry.set_text(meta.get("board_serial", ""))
+            self._board_product_entry.set_text(meta.get("board_product", ""))
+            self._model_entry.set_text(meta.get("model", ""))
+            cov = meta.get("chassis_cover", "")
+            self._cover_combo.set_active_id(cov if cov in ("", "Fermé", "Ouvert") else "")
+            self._hw_changes_buf.set_text(meta.get("hw_changes", ""))
+        finally:
+            self._loading_meta = False
+
+    def _on_meta_changed(self, *_):
+        if getattr(self, "_loading_meta", False):
+            return
+        self._schedule_autosave()
+
+    def _schedule_autosave(self):
+        if self._autosave_timer_id is not None:
+            try:
+                GLib.source_remove(self._autosave_timer_id)
+            except Exception:
+                pass
+            self._autosave_timer_id = None
+        if hasattr(self, "_meta_status_lbl"):
+            self._meta_status_lbl.set_markup('<span foreground="#f9e2af">Sauvegarde…</span>')
+        self._autosave_timer_id = GLib.timeout_add(400, self._flush_autosave)
+
+    def _flush_autosave(self):
+        self._autosave_timer_id = None
+        try:
+            meta = self._get_meta()
+            save_report_meta(meta)
+            if hasattr(self, "_meta_status_lbl"):
+                self._meta_status_lbl.set_markup('<span foreground="#a6e3a1">✓ Enregistré</span>')
+        except Exception as e:
+            if hasattr(self, "_meta_status_lbl"):
+                self._meta_status_lbl.set_markup(f'<span foreground="#f38ba8">⚠ Erreur : {GLib.markup_escape_text(str(e)[:40])}</span>')
+        return False
+
+    def get_meta_and_flush(self) -> dict:
+        """Retourne les métadonnées en direct du formulaire et force leur sauvegarde immédiate."""
+        if self._autosave_timer_id is not None:
+            try:
+                GLib.source_remove(self._autosave_timer_id)
+            except Exception:
+                pass
+            self._autosave_timer_id = None
+        meta = self._get_meta()
+        try:
+            save_report_meta(meta)
+            if hasattr(self, "_meta_status_lbl"):
+                self._meta_status_lbl.set_markup('<span foreground="#a6e3a1">✓ Enregistré</span>')
+        except Exception:
+            pass
+        return meta
+
+    def _reset_for_new_server(self, _):
+        """Mémorise la fiche courante puis réinitialise les champs propres au serveur."""
+        cur = self._get_meta()
+        self._prev_meta = dict(cur)
+        self._btn_restore_meta.set_sensitive(True)
+        new_meta = {
+            "system_name": "",
+            "operator": cur.get("operator", ""),
+            "client": cur.get("client", ""),
+            "ambient_temp": cur.get("ambient_temp", ""),
+            "fan_speed": cur.get("fan_speed", ""),
+            "chassis_cover": "",
+            "order_no": "",
+            "serial": "",
+            "chassis_serial": "",
+            "board_serial": "",
+            "board_product": "",
+            "model": "",
+            "hw_changes": "",
+        }
+        self._apply_meta_to_form(new_meta)
+        self._flush_autosave()
+
+    def _restore_prev_meta(self, _):
+        if not self._prev_meta:
+            return
+        self._apply_meta_to_form(self._prev_meta)
+        self._flush_autosave()
+
+    def _detect_identity(self, _, only_empty: bool = False):
+        """Détecte serveur, carte mère et séries (DMI → dmidecode → IPMI FRU) dans un thread."""
         def work():
             try:
-                from core.identity import collect_identity, best_serial
+                from core.identity import collect_identity, best_serial, format_identity_sources
                 ident = collect_identity()
-                serial = best_serial(ident)
                 model = " ".join(x for x in (ident.get("vendor"), ident.get("model")) if x)
+                board_prod = " ".join(x for x in (ident.get("board_vendor"), ident.get("board_product")) if x)
+                serial_sys = ident.get("serial") or ""
+                serial_ch = ident.get("chassis_serial") or ""
+                serial_bm = ident.get("board_serial") or ""
+                fallback_sn = best_serial(ident)
+                srcs = format_identity_sources(ident)
             except Exception:
-                serial, model = "", ""
+                model = board_prod = serial_sys = serial_ch = serial_bm = fallback_sn = srcs = ""
+
             def apply():
-                # Le bouton est une demande explicite : les valeurs détectées REMPLACENT celles déjà saisies (plus besoin d'effacer d'abord)
-                if serial:
-                    self._serial_entry.set_text(serial)
-                if model:
-                    self._model_entry.set_text(model)
-                if (serial or model) and not self._system_name_entry.get_text().strip():
-                    self._system_name_entry.set_text(model or serial)      # nom de la machine : seulement s'il est vide
-                if not serial and not model:
-                    self.win._show_dialog("Identité introuvable",
-                                          "Numéro de série non lisible (essayez « sudo -v » avant de lancer BenchSuite).")
+                self._loading_meta = True
+                changed = False
+                try:
+                    def _set(entry, val):
+                        nonlocal changed
+                        if not val:
+                            return
+                        if only_empty and entry.get_text().strip():
+                            return
+                        entry.set_text(val)
+                        changed = True
+
+                    _set(self._model_entry, model)
+                    _set(self._board_product_entry, board_prod)
+                    _set(self._serial_entry, serial_sys or (fallback_sn if not (serial_ch or serial_bm) else ""))
+                    _set(self._chassis_serial_entry, serial_ch)
+                    _set(self._board_serial_entry, serial_bm)
+                    if (model or fallback_sn) and not self._system_name_entry.get_text().strip():
+                        self._system_name_entry.set_text(model or fallback_sn)
+                        changed = True
+                finally:
+                    self._loading_meta = False
+
+                if changed:
+                    self._flush_autosave()
+                    if srcs and hasattr(self, "_meta_status_lbl"):
+                        self._meta_status_lbl.set_markup(
+                            f'<span foreground="#a6e3a1">✓ Détecté ({GLib.markup_escape_text(srcs)})</span>'
+                        )
+                elif not only_empty and not any((model, board_prod, serial_sys, serial_ch, serial_bm)):
+                    self.win._show_dialog(
+                        "Identité introuvable",
+                        "Numéros de série et modèle non lisibles (DMI / dmidecode / IPMI FRU).\n"
+                        "Essayez « sudo -v » ou le mode admin avant de relancer.",
+                    )
                 return False
             GLib.idle_add(apply)
         threading.Thread(target=work, daemon=True).start()
 
     def _save_system_name(self, _):
         try:
-            meta = self._get_meta()
-            save_report_meta(meta)
-            self.win._show_dialog("Informations enregistrées", f"Système: {meta.get('system_name')}\nOpérateur: {meta.get('operator')}\nClient: {meta.get('client')}")
+            meta = self.get_meta_and_flush()
+            self.win._show_dialog(
+                "Informations enregistrées",
+                f"Système : {meta.get('system_name') or '—'}\n"
+                f"Modèle : {meta.get('model') or '—'}\n"
+                f"S/N sys : {meta.get('serial') or '—'} | S/N châssis : {meta.get('chassis_serial') or '—'} | S/N CM : {meta.get('board_serial') or '—'}",
+            )
         except Exception as e:
             self.win._show_dialog("Erreur", str(e))
 
@@ -2055,7 +2285,7 @@ class ResultsPage(Gtk.Box):
 
     def _export_all(self, _):
         if not self._results: return
-        results, sysinfo, meta = list(self._results), self.win.system_info_snapshot(), self._get_meta()
+        results, sysinfo, meta = list(self._results), self.win.system_info_snapshot(), self.get_meta_and_flush()
 
         def work():
             os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -2403,6 +2633,12 @@ class BenchWindow(Adw.ApplicationWindow):
                 ls.deactivate()
         except Exception:
             pass
+        rp = getattr(self, "_results_page", None)
+        try:
+            if rp is not None and hasattr(rp, "get_meta_and_flush"):
+                rp.get_meta_and_flush()
+        except Exception:
+            pass
         deadline = time.time() + 8
         for w in workers:
             try:
@@ -2565,6 +2801,16 @@ class BenchWindow(Adw.ApplicationWindow):
         except Exception:
             snap = None
         return snap
+
+    def get_current_report_meta(self) -> dict:
+        """Retourne les métadonnées en direct de l'onglet Résultats (et les sauvegarde immédiatement)."""
+        rp = getattr(self, "_results_page", None)
+        if rp is not None and hasattr(rp, "get_meta_and_flush"):
+            try:
+                return rp.get_meta_and_flush()
+            except Exception:
+                pass
+        return load_report_meta()
 
     def _build_home(self):
         """Accueil orienté action : actions rapides, état de la machine (détecté en arrière-plan), tests cliquables, nouveautés repliées."""

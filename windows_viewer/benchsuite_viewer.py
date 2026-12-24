@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VIEWER_VERSION = "1.0.43"
+VIEWER_VERSION = "1.0.44"
 DB_SCHEMA_VERSION = 1
 IGNORED_FILES = {"benchsuite.db", "benchsuite.db-wal", "benchsuite.db-shm", "benchsuite.db-journal"}
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
@@ -122,7 +122,7 @@ def _classify_file(path: Path, is_report_json: Optional[bool] = None) -> str:
     ext = path.suffix.lower()
     if name.startswith("fleet_summary"):
         return "fleet"
-    if name.startswith("dmesg") and ext in (".txt", ".log", ""):
+    if (name.startswith("dmesg") or "_dmesg_" in name or name.endswith("_dmesg.txt") or name.endswith("_dmesg.log")) and ext in (".txt", ".log", ""):
         return "dmesg"
     if name in ("state.json", "benchsuite_history.json") or "history" in name and ext == ".json":
         return "session_state"
@@ -698,8 +698,9 @@ class BenchSuiteDB:
                 rid = rrow["id"]
                 drel = rrow["dir_rel_path"]
                 dfiles = files_by_dir.get(drel, [])
-                stem = Path(rrow["file_name"]).stem  # ex: benchsuite_report_20261116_120000
-                ts_suffix = stem.replace("benchsuite_report", "", 1)
+                stem = Path(rrow["file_name"]).stem  # ex: Proto_Pad_3mm_20261224_120000 ou benchsuite_report_20261116_120000
+                _m_ts = re.search(r"(\d{8}_\d{6})", stem)
+                ts_suffix = f"_{_m_ts.group(1)}" if _m_ts else stem.replace("benchsuite_report", "", 1)
                 is_single_report_dir = (dir_reports_count.get(drel, 0) == 1)
 
                 def _pick(target_kind: str) -> Optional[str]:

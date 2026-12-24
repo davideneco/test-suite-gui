@@ -98,7 +98,7 @@ def print_banner():
  |  _ \\ / _ \\ '_ \\ / __| '_ \\ \\___ \\| | | | | __/ _ \\
  | |_) |  __/ | | | (__| | | | ___) | |_| | | ||  __/
  |____/ \\___|_| |_|\\___|_| |_||____/ \\__,_|_|\\__\\___|{TermColor.RESET}
-                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.43{TermColor.RESET}
+                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.44{TermColor.RESET}
 """
     print(banner)
 
@@ -997,7 +997,7 @@ def main(argv=None):
         from core import fleet
         rows = fleet.collect_fleet(args.fleet)
         if not rows:
-            print(f"{TermColor.RED}Aucun rapport benchsuite_report_*.json trouvé sous {args.fleet}{TermColor.RESET}")
+            print(f"{TermColor.RED}Aucun rapport JSON BenchSuite trouvé sous {args.fleet}{TermColor.RESET}")
             return EXIT_USAGE
         fleet.flag_outliers(rows)
         paths = fleet.write_fleet(rows, args.fleet)

@@ -20,16 +20,26 @@ TEMP_TOL_C = 5.0        # un hotspot à plus de 5 °C au-dessus de la médiane d
 
 
 def _latest_reports(root: str) -> Dict[str, str]:
-    """{clé machine: chemin du rapport JSON le plus récent}."""
+    """{clé machine: chemin du rapport JSON le plus récent} (accepte anciens et nouveaux noms de fichiers)."""
     best: Dict[str, tuple] = {}
-    paths = (glob.glob(os.path.join(root, "**", "benchsuite_report_*.json"), recursive=True)
-             + glob.glob(os.path.join(root, "**", "benchsuite_report.json"), recursive=True))
-    for path in set(paths):
+    ignored = {"state.json", "session.json", "benchsuite_history.json", "report_meta.json"}
+    for path in glob.glob(os.path.join(root, "**", "*.json"), recursive=True):
+        bn = os.path.basename(path).lower()
+        if bn in ignored or bn.startswith("inventaire_") or bn.startswith("fleet_summary"):
+            continue
         try:
             with open(path, encoding="utf-8") as f:
                 head = json.load(f)
+            if not isinstance(head, dict):
+                continue
+            is_legacy_name = bn.startswith("benchsuite_report")
+            has_report_shape = isinstance(head.get("results"), list) and (
+                "benchsuite_version" in head or "system" in head or "verdict" in head
+            )
+            if not (has_report_shape or (is_legacy_name and "metadata" in head and "exported_at" in head)):
+                continue
             meta = head.get("metadata", {})
-            key = meta.get("serial") or meta.get("system_name") or os.path.basename(os.path.dirname(path))
+            key = meta.get("serial") or meta.get("chassis_serial") or meta.get("system_name") or os.path.basename(os.path.dirname(path))
             stamp = head.get("exported_at", "") or ""
             if key not in best or stamp > best[key][0]:
                 best[key] = (stamp, path)

@@ -74,37 +74,65 @@ def _report_system_name(report_meta: dict = None) -> str:
         return "Système testé"
 
 
+METADATA_KEYS = (
+    "system_name",
+    "operator",
+    "client",
+    "ambient_temp",
+    "fan_speed",
+    "chassis_cover",
+    "order_no",
+    "serial",
+    "chassis_serial",
+    "board_serial",
+    "board_product",
+    "model",
+    "hw_changes",
+)
+
+
 def save_report_meta(meta: dict) -> str:
-    """Sauvegarde les métadonnées (nom système, testeur, client) du rapport."""
+    """Sauvegarde atomiquement les métadonnées (nom système, séries, config physique…) du rapport."""
     cfg_dir = os.path.expanduser("~/.config/benchsuite")
     os.makedirs(cfg_dir, exist_ok=True)
     path = os.path.join(cfg_dir, "report_meta.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    clean = {k: str((meta or {}).get(k, "") or "") for k in METADATA_KEYS}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(clean, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
     # Compatibility
     try:
-        with open(os.path.join(cfg_dir, "system_name"), "w", encoding="utf-8") as f:
-            f.write(meta.get("system_name", "").strip())
+        tmp_sn = os.path.join(cfg_dir, "system_name.tmp")
+        with open(tmp_sn, "w", encoding="utf-8") as f:
+            f.write(clean.get("system_name", "").strip())
+        os.replace(tmp_sn, os.path.join(cfg_dir, "system_name"))
     except Exception:
         pass
     return path
 
 
 def load_report_meta() -> dict:
+    """Charge les métadonnées sauvegardées en garantissant la présence de toutes les clés attendues."""
+    defaults = {k: "" for k in METADATA_KEYS}
     cfg = os.path.expanduser("~/.config/benchsuite/report_meta.json")
     if os.path.exists(cfg):
         try:
-            return json.load(open(cfg, "r", encoding="utf-8"))
+            with open(cfg, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+            if isinstance(data, dict):
+                defaults.update({k: str(v or "") for k, v in data.items() if k in defaults})
+                return defaults
         except Exception:
             pass
     old_cfg = os.path.expanduser("~/.config/benchsuite/system_name")
-    name = ""
     try:
         if os.path.exists(old_cfg):
-            name = open(old_cfg, "r", encoding="utf-8").read().strip()
+            with open(old_cfg, "r", encoding="utf-8") as f:
+                defaults["system_name"] = f.read().strip()
     except Exception:
         pass
-    return {"system_name": name, "operator": "", "client": ""}
+    return defaults
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -625,9 +653,14 @@ def _report_payload(results: List[BenchmarkResult], report_meta: dict = None,
             "client": meta.get("client", ""),
             "ambient_temp": meta.get("ambient_temp", ""),
             "fan_speed": meta.get("fan_speed", ""),
+            "chassis_cover": meta.get("chassis_cover", ""),
             "order_no": meta.get("order_no", ""),
             "serial": meta.get("serial", ""),
+            "chassis_serial": meta.get("chassis_serial", ""),
+            "board_serial": meta.get("board_serial", ""),
+            "board_product": meta.get("board_product", ""),
             "model": meta.get("model", ""),
+            "hw_changes": meta.get("hw_changes", ""),
         },
         "system": {
             "name": _report_system_name(meta),
@@ -1067,3 +1100,13 @@ def format_report_dir_name(report_meta: dict = None, suffix: str = "", dt: datet
     if suffix:
         name = f"{name}_{_safe_folder_part(suffix)}"
     return name
+
+
+def format_report_file_stem(report_meta: dict = None, dt: datetime = None) -> str:
+    """Construit le préfixe de fichier exporté incluant le nom donné par l'utilisateur :
+    <nom_système>_<AAAAMMJJ_HHMMSS> (compatible Windows / Linux, longueur bornée).
+    """
+    when = dt or datetime.now()
+    srv = _safe_folder_part(_report_system_name(report_meta))[:60].rstrip("._-") or "rapport"
+    stamp = when.strftime("%Y%m%d_%H%M%S")
+    return f"{srv}_{stamp}"

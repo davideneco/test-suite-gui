@@ -2,6 +2,12 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.44 — nommage des fichiers exportés, fiche R&amp;D auto-sauvegardée, détection DMI + IPMI FRU &amp; modifications physiques :</b> "
+    "(1) <b>Fichiers nommés selon votre essai :</b> tous les exports (CSV, JSON, PDF, HTML, <tt>_dmesg.txt</tt> et HTML téléchargé modifié) portent désormais le nom système saisi (<tt>&lt;nom_système&gt;_AAAAMMJJ_HHMMSS.*</tt>) avec un horodatage commun ; "
+    "<tt>core/fleet.py</tt> et <tt>windows_viewer/benchsuite_viewer.py</tt> restent compatibles avec les anciens et nouveaux noms. "
+    "(2) <b>Grande fiche métadonnées &amp; sauvegarde automatique :</b> dans <i>Résultats</i>, la fiche passe en carte pleine largeur (2 colonnes spacieuses) avec <b>auto-sauvegarde instantanée</b> (fini les oublis de clic), indicateur <i>✓ Enregistré</i>, source unique partagée entre <i>Résultats</i>, les pages de test et <i>Séquence</i>, et boutons <b>🆕 Nouveau serveur</b> / <b>📋 Reprendre fiche précédente</b>. "
+    "(3) <b>Détection matériel enrichie :</b> <tt>core/identity.py</tt> enchaîne DMI, <tt>dmidecode</tt>, <b>IPMI FRU</b> (EEPROM BMC, priorisant <i>Builtin FRU ID 0</i>) et <tt>hostname</tt> pour remplir séparément modèle serveur, carte mère et numéros de série système / châssis / carte mère avec leur source. "
+    "(4) <b>Modifications physiques :</b> ajout des champs <b>Capot châssis</b> (Fermé / Ouvert) et <b>Modifications physiques / Notes matériel</b> (pâte/pad thermique, déflecteur, riser…), affichés dans PDF/CSV et <b>éditables après coup</b> dans le rapport HTML.",
     "<b>Version 1.0.43 — comparateur libre de courbes multi-fichiers dans le viewer :</b> "
     "ajout de l’onglet <b>📈 Comparateur</b> dans le viewer local (<tt>windows_viewer/benchsuite_viewer.py</tt>) "
     "pour superposer librement des courbes provenant de plusieurs rapports différents (indexés dans <tt>benchsuite.db</tt>, "

@@ -30,6 +30,7 @@ from exporters.common import (
     _series_for_result,
     _system_sections,
     _ts,
+    format_report_file_stem,
     unique_result_names,
 )
 
@@ -297,10 +298,10 @@ def _simple_pdf_chart(result: BenchmarkResult, width_pts: float, height_pts: flo
 
 
 def export_pdf(results: List[BenchmarkResult], out_dir: str,
-               system_info_data: dict = None, report_meta: dict = None) -> str:
+               system_info_data: dict = None, report_meta: dict = None, dt=None) -> str:
     results = unique_result_names(results)
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"benchsuite_report_{_ts()}.pdf")
+    path = os.path.join(out_dir, f"{format_report_file_stem(report_meta, dt)}.pdf")
     payload = _report_payload(results, report_meta, system_info_data)
     try:
         from reportlab.lib.pagesizes import A4
@@ -350,19 +351,30 @@ def export_pdf(results: List[BenchmarkResult], out_dir: str,
     meta = payload.get("metadata", {})
     operator = meta.get("operator", "")
     client = meta.get("client", "")
-    meta_text = ""
-    if meta.get("model"): meta_text += f"Modèle : <b>{_html.escape(meta['model'])}</b> &nbsp; "
-    if meta.get("serial"): meta_text += f"N° de série : <b>{_html.escape(meta['serial'])}</b> &nbsp; "
-    if meta.get("order_no"): meta_text += f"Commande : <b>{_html.escape(meta['order_no'])}</b> &nbsp; "
-    if operator: meta_text += f"Opérateur : <b>{_html.escape(operator)}</b> &nbsp; "
-    if client: meta_text += f"Client : <b>{_html.escape(client)}</b> &nbsp; "
-    ambient = meta.get("ambient_temp", "")
-    fan = meta.get("fan_speed", "")
-    if ambient: meta_text += f"T. ambiante : <b>{_html.escape(ambient)}</b> &nbsp; "
-    if fan: meta_text += f"Ventilation : <b>{_html.escape(fan)}</b>"
-    
-    if meta_text:
-        story.append(Paragraph(meta_text.strip(" &nbsp;"), normal))
+    meta_parts = []
+    for key, lbl in (
+        ("model", "Modèle"),
+        ("board_product", "Carte mère"),
+        ("serial", "S/N système"),
+        ("chassis_serial", "S/N châssis"),
+        ("board_serial", "S/N CM"),
+        ("order_no", "Commande"),
+        ("operator", "Opérateur"),
+        ("client", "Client"),
+        ("ambient_temp", "T. ambiante"),
+        ("fan_speed", "Ventilation"),
+        ("chassis_cover", "Capot"),
+    ):
+        val = meta.get(key, "")
+        if val:
+            meta_parts.append(f"{lbl} : <b>{_html.escape(str(val))}</b>")
+    if meta_parts:
+        story.append(Paragraph(" &nbsp;·&nbsp; ".join(meta_parts), normal))
+    if meta.get("hw_changes"):
+        story.append(Paragraph(
+            f"Modifications physiques : <b>{_html.escape(str(meta['hw_changes'])).replace(chr(10), '<br/>')}</b>",
+            normal,
+        ))
     story.append(Paragraph(f"Export : {payload['exported_at']} - Version : {payload['benchsuite_version']}", normal))
     story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#f97316")))
     story.append(Spacer(1, 5*mm))

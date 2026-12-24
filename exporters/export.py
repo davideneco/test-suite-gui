@@ -18,7 +18,7 @@ def get_hardware_report():
     except Exception:
         return {}
 
-APP_VERSION = "1.0.43"
+APP_VERSION = "1.0.44"
 
 # Rapports : onglet « Séquence & électronique » (courbes de la séquence, relevés de tensions/ventilateurs), sections PDF et lignes CSV
 # correspondantes. Désactivé : les relevés restent collectés et présents dans le JSON, mais ne s'affichent plus dans HTML / PDF / CSV.
@@ -73,7 +73,9 @@ from exporters.common import (  # noqa: E402, F401
     _ts,
     _verdict_for,
     compact_raw_output,
+    METADATA_KEYS,
     format_report_dir_name,
+    format_report_file_stem,
     load_report_meta,
     save_report_meta,
     unique_result_names,
@@ -120,26 +122,26 @@ from exporters.html_report import (  # noqa: E402, F401
 
 
 def export_json(results: List[BenchmarkResult], out_dir: str, report_meta: dict = None,
-                system_info_data: dict = None) -> str:
+                system_info_data: dict = None, dt: datetime = None) -> str:
     results = unique_result_names(results)
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"benchsuite_report_{_ts()}.json")
+    path = os.path.join(out_dir, f"{format_report_file_stem(report_meta, dt)}.json")
     with open(path, "w", encoding="utf-8") as f:
         f.write(_dumps_compact_json(_trim_payload_for_json(_report_payload(results, report_meta, system_info_data))))
     return path
 
 
 def export_csv(results: List[BenchmarkResult], out_dir: str, report_meta: dict = None,
-               system_info_data: dict = None, condensed: bool = False) -> str:
+               system_info_data: dict = None, condensed: bool = False, dt: datetime = None) -> str:
     results = unique_result_names(results)
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"benchsuite_report_{_ts()}.csv")
+    path = os.path.join(out_dir, f"{format_report_file_stem(report_meta, dt)}.csv")
     payload = _report_payload(results, report_meta, system_info_data)
     rows = []
     rows.append({"section":"metadata", "item":"system_name", "key":"", "value":payload["system"]["name"]})
     rows.append({"section":"metadata", "item":"exported_at", "key":"", "value":payload["exported_at"]})
     rows.append({"section":"metadata", "item":"benchsuite_version", "key":"", "value":payload["benchsuite_version"]})
-    for mk in ("model", "serial", "order_no", "operator", "client", "ambient_temp", "fan_speed"):
+    for mk in ("model", "board_product", "serial", "chassis_serial", "board_serial", "order_no", "operator", "client", "ambient_temp", "fan_speed", "chassis_cover", "hw_changes"):
         if payload["metadata"].get(mk):
             rows.append({"section":"metadata", "item":mk, "key":"", "value":payload["metadata"][mk]})
 
@@ -232,10 +234,10 @@ def export_csv(results: List[BenchmarkResult], out_dir: str, report_meta: dict =
         w.writeheader(); w.writerows(rows)
     return path
 
-def export_dmesg_file(out_dir: str, report_meta: dict = None, lines: int = 300) -> str:
-    """Écrit dmesg dans un fichier séparé, sans l'injecter aux exports."""
+def export_dmesg_file(out_dir: str, report_meta: dict = None, lines: int = 300, dt: datetime = None) -> str:
+    """Écrit dmesg dans un fichier séparé portant le nom système de l'essai."""
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"dmesg_{_ts()}.txt")
+    path = os.path.join(out_dir, f"{format_report_file_stem(report_meta, dt)}_dmesg.txt")
     log = collect_dmesg_log(lines=lines)
     with open(path, "w", encoding="utf-8") as f:
         f.write("BenchSuite - dmesg\n")
@@ -266,15 +268,16 @@ def export_dmesg_file(out_dir: str, report_meta: dict = None, lines: int = 300) 
 
 def export_all(results: List[BenchmarkResult], out_dir: str, report_meta: dict = None,
                system_info_data: dict = None) -> dict:
-    """Exporte tous les formats dans un dossier unique avec dmesg séparé."""
-    base_name = format_report_dir_name(report_meta)
+    """Exporte tous les formats dans un dossier unique avec horodatage et préfixe communs."""
+    dt = datetime.now()
+    base_name = format_report_dir_name(report_meta, dt=dt)
     report_dir = os.path.join(out_dir, base_name)
     os.makedirs(report_dir, exist_ok=True)
     return {
         "dossier": report_dir,
-        "csv": export_csv(results, report_dir, report_meta, system_info_data),
-        "json": export_json(results, report_dir, report_meta, system_info_data),
-        "pdf": export_pdf(results, report_dir, system_info_data=system_info_data, report_meta=report_meta),
-        "html": export_html(results, report_dir, report_meta, system_info_data),
-        "dmesg": export_dmesg_file(report_dir, report_meta),
+        "csv": export_csv(results, report_dir, report_meta, system_info_data, dt=dt),
+        "json": export_json(results, report_dir, report_meta, system_info_data, dt=dt),
+        "pdf": export_pdf(results, report_dir, system_info_data=system_info_data, report_meta=report_meta, dt=dt),
+        "html": export_html(results, report_dir, report_meta, system_info_data, dt=dt),
+        "dmesg": export_dmesg_file(report_dir, report_meta, dt=dt),
     }

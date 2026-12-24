@@ -574,7 +574,8 @@ assert.strictEqual(savedPayload.report_summary, 'Test OK — serveur prêt pour 
 assert(typeof savedPayload.summary_edit_ts === 'number' && savedPayload.summary_edit_ts > 0);
 assert.strictEqual(clonedEls['#reportSummaryEditor'].textContent, 'Test OK — serveur prêt pour expédition.');
 assert.strictEqual(clonedEls['#reportSummaryStatus'].textContent, '');
-assert.strictEqual(global.__clicked[0].download, 'benchsuite_report_modifie.html');
+assert(global.__clicked[0].download.endsWith('_modifie.html'), 'nom inattendu: ' + global.__clicked[0].download);
+assert(!global.__clicked[0].download.startsWith('benchsuite_report_'), 'doit inclure le nom système');
 console.log('NODE_SUMMARY_OK');
 """
         runner = os.path.join(self.tmpdir, "test_summary.js")

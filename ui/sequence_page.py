@@ -1013,12 +1013,19 @@ class SequencePage(Gtk.Box):
             sysinfo = self.win.system_info_snapshot()
         except Exception:
             pass
+        live_meta = {}
+        try:
+            if hasattr(self.win, "get_current_report_meta"):
+                live_meta = dict(self.win.get_current_report_meta() or {})
+        except Exception:
+            live_meta = {}
         params = {
             "fio_path": fio_path,
             "cooldown": float(self._cool.get_value()),
             "stop_on_fault": self._stop_fault.get_active(),
             "suite_slug": self._suite_slug or "sequence",
             "reference_name": self._selected_reference_name(),
+            "report_meta": live_meta,
         }
         threading.Thread(target=self._worker, args=(steps, sysinfo, params), daemon=True).start()
 
@@ -1043,14 +1050,23 @@ class SequencePage(Gtk.Box):
         from core import preflight, inventory
         from exporters.export import load_report_meta
         from core.identity import collect_identity, best_serial
-        meta = dict(load_report_meta())
+        meta = dict(params.get("report_meta") or load_report_meta())
         try:
             ident = collect_identity()
-            meta.setdefault("serial", best_serial(ident))
-            meta.setdefault("model", " ".join(x for x in (ident.get("vendor"), ident.get("model")) if x))
+            if not meta.get("serial"):
+                meta["serial"] = best_serial(ident)
+            if not meta.get("chassis_serial") and ident.get("chassis_serial"):
+                meta["chassis_serial"] = ident["chassis_serial"]
+            if not meta.get("board_serial") and ident.get("board_serial"):
+                meta["board_serial"] = ident["board_serial"]
+            if not meta.get("board_product") and (ident.get("board_vendor") or ident.get("board_product")):
+                meta["board_product"] = " ".join(x for x in (ident.get("board_vendor"), ident.get("board_product")) if x)
+            if not meta.get("model"):
+                meta["model"] = " ".join(x for x in (ident.get("vendor"), ident.get("model")) if x)
         except Exception:
             pass
-        meta.setdefault("system_name", meta.get("model") or "machine")
+        if not meta.get("system_name"):
+            meta["system_name"] = meta.get("model") or "machine"
         suite_slug = params.get("suite_slug") or "sequence"
         reference = None
         ref_name = params.get("reference_name") or ""
