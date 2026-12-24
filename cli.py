@@ -102,7 +102,7 @@ def print_banner():
  |  _ \\ / _ \\ '_ \\ / __| '_ \\ \\___ \\| | | | | __/ _ \\
  | |_) |  __/ | | | (__| | | | ___) | |_| | | ||  __/
  |____/ \\___|_| |_|\\___|_| |_||____/ \\__,_|_|\\__\\___|{TermColor.RESET}
-                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.47{TermColor.RESET}
+                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.48{TermColor.RESET}
 """
     print(banner)
 
@@ -473,16 +473,31 @@ def run_info_report(args) -> int:
 
 
 def build_meta(args, ident: dict) -> dict:
-    """Métadonnées de rapport : identité machine + saisie opérateur."""
+    """Métadonnées de rapport : identité machine (DMI / dmidecode / IPMI FRU) + saisie opérateur."""
     from core.identity import best_serial
     import socket
     serial = args.serial or best_serial(ident)
+    chassis_serial = getattr(args, "chassis_serial", None) or ident.get("chassis_serial", "")
+    board_serial = getattr(args, "board_serial", None) or ident.get("board_serial", "")
+    board_product = getattr(args, "board_product", None) or " ".join(
+        x for x in (ident.get("board_vendor"), ident.get("board_product")) if x
+    )
     model = args.model or " ".join(x for x in (ident.get("vendor"), ident.get("model")) if x)
     name = args.sysname or (f"{model} {serial}".strip() if (model or serial) else socket.gethostname())
     return {
-        "system_name": name, "operator": args.operator or "", "client": args.client or "",
-        "order_no": args.order or "", "serial": serial, "model": model,
-        "ambient_temp": args.ambient or "", "fan_speed": args.fan or "",
+        "system_name": name,
+        "operator": args.operator or "",
+        "client": args.client or "",
+        "order_no": args.order or "",
+        "serial": serial,
+        "chassis_serial": chassis_serial,
+        "board_serial": board_serial,
+        "board_product": board_product,
+        "model": model,
+        "ambient_temp": args.ambient or "",
+        "fan_speed": args.fan or "",
+        "chassis_cover": getattr(args, "cover", None) or "",
+        "hw_changes": getattr(args, "hw_changes", None) or "",
     }
 
 
@@ -866,6 +881,12 @@ def build_parser():
 
     parser.add_argument("--diff-out", default=None, metavar="DOSSIER",
                         help="Dossier de sortie pour le rapport HTML généré par --diff (défaut : dossier du premier fichier)")
+    parser.add_argument("--diff-all", action="store_true",
+                        help="Avec --diff <dossier>, compare tous les rapports trouvés sans ne garder que le plus récent par nom d'essai")
+    parser.add_argument("--diff-json", default=None, metavar="FICHIER",
+                        help="Avec --diff, écrit aussi la synthèse comparative complète en JSON")
+    parser.add_argument("--diff-csv", default=None, metavar="FICHIER",
+                        help="Avec --diff, écrit aussi le classement et les écarts (ΔT, ΔT ambiante, ΔW) en CSV")
 
     parser.add_argument("-p", "--param", nargs="+", metavar="test_id.param=val",
                         help="Surcharger un paramètre (ex: gpu_fryer.time_s=120)")
@@ -882,10 +903,15 @@ def build_parser():
     ident.add_argument("--client", default=None, help="Client (sert aussi à ranger les résultats)")
     ident.add_argument("--operator", default=None, help="Opérateur")
     ident.add_argument("--order", default=None, help="Numéro de commande / dossier")
-    ident.add_argument("--serial", default=None, help="Numéro de série (défaut : détecté via DMI)")
-    ident.add_argument("--model", default=None, help="Modèle de la machine (défaut : détecté via DMI)")
+    ident.add_argument("--serial", default=None, help="Numéro de série système (défaut : détecté via DMI / dmidecode / IPMI FRU)")
+    ident.add_argument("--chassis-serial", default=None, help="Numéro de série châssis (défaut : DMI / FRU)")
+    ident.add_argument("--board-serial", default=None, help="Numéro de série carte mère (défaut : DMI / FRU)")
+    ident.add_argument("--board-product", default=None, help="Modèle carte mère (défaut : DMI / FRU)")
+    ident.add_argument("--model", default=None, help="Modèle de la machine (défaut : détecté via DMI / FRU)")
     ident.add_argument("--ambient", default=None, help="Température ambiante (°C)")
     ident.add_argument("--fan", default=None, help="Ventilation / remarque")
+    ident.add_argument("--cover", default=None, choices=["Fermé", "Ouvert"], help="État du capot châssis (Fermé ou Ouvert)")
+    ident.add_argument("--hw-changes", default=None, help="Modifications physiques non détectables (pâte/pad thermique, déflecteur, riser…)")
     ver = parser.add_argument_group("verdict automatique (critères modifiables à chaque test)")
     ver.add_argument("--criteria", metavar="FICHIER", help="Fichier JSON de critères (modèle : --criteria-template)")
     ver.add_argument("--crit", nargs="+", metavar="EXPR", help="Critères en ligne, ex : gpu.tflops>=70 gpu.temp_hotspot_max_c<=95:warn")
@@ -956,7 +982,7 @@ def main(argv=None):
         loaded = []
         for path in args.diff:
             if os.path.isdir(path):
-                found = cmp_mod.collect_reports_from_dir(path)
+                found = cmp_mod.collect_reports_from_dir(path, dedupe_by_name=not args.diff_all)
                 if not found:
                     print(f"{TermColor.YELLOW}⚠ Aucun rapport BenchSuite trouvé dans {path}{TermColor.RESET}")
                     continue
@@ -981,6 +1007,18 @@ def main(argv=None):
             return EXIT_USAGE
         comp = cmp_mod.compare_reports(loaded)
         print(cmp_mod.render_comparison_text(comp))
+        if args.diff_json:
+            try:
+                cmp_mod.export_comparison_json(comp, args.diff_json)
+                print(f"{TermColor.GREEN}✓{TermColor.RESET} Synthèse JSON : {args.diff_json}")
+            except OSError as exc:
+                print(f"{TermColor.YELLOW}⚠ Impossible d'écrire {args.diff_json} : {exc}{TermColor.RESET}")
+        if args.diff_csv:
+            try:
+                cmp_mod.render_comparison_csv(comp, out_path=args.diff_csv)
+                print(f"{TermColor.GREEN}✓{TermColor.RESET} Tableau CSV   : {args.diff_csv}")
+            except OSError as exc:
+                print(f"{TermColor.YELLOW}⚠ Impossible d'écrire {args.diff_csv} : {exc}{TermColor.RESET}")
         if not args.no_export:
             first_arg = os.path.abspath(args.diff[0])
             default_dir = first_arg if os.path.isdir(first_arg) else (os.path.dirname(first_arg) or ".")

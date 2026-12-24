@@ -2,6 +2,21 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.48 — finalisation du périmètre R&amp;D unitaire (sans déploiement réseau/xCAT) :</b> "
+    "(1) <b>CLI (<tt>cli.py</tt>) :</b> <tt>build_meta</tt> détecte désormais automatiquement carte mère et séries "
+    "châssis/CM (<tt>DMI → dmidecode → IPMI FRU</tt>) et ajoute les options <tt>--board-product</tt>, "
+    "<tt>--chassis-serial</tt>, <tt>--board-serial</tt>, <tt>--cover</tt> (Fermé/Ouvert) et <tt>--hw-changes</tt>. "
+    "La commande <tt>--diff</tt> gagne <tt>--diff-all</tt> (compare aussi des runs portant le même nom), "
+    "<tt>--diff-csv</tt> et <tt>--diff-json</tt>. "
+    "(2) <b>Comparateur thermique enrichi (<tt>core/compare.py</tt>, HTML, viewer Windows) :</b> affiche en indicatif "
+    "le <b>ΔT ramené à l’ambiante</b> (<tt>Tmax − Tamb</tt>) lorsque les deux essais renseignent une température ambiante, "
+    "et alerte automatiquement si les tests exécutés ou leurs durées (&gt; 20 % et &gt; 30 s) diffèrent. "
+    "Dans le rapport HTML, l’édition de <i>Modifications physiques</i> (<tt>#hwChangesEditor</tt>) rafraîchit en direct "
+    "la <i>Conclusion automatique</i> et le comparateur. "
+    "(3) <b>Interface GTK4 (<tt>main.py</tt>) :</b> onglet <i>Résultats</i> enrichi d’un bouton "
+    "<b>🧬 Dupliquer en variante</b> (<tt>_v2</tt>, <tt>_v3</tt>… en conservant le serveur/séries/ambiance) et d’un bandeau "
+    "de <b>Conclusion en direct</b> ; onglet <i>Historique</i> enrichi d’un bouton <b>📁 Comparer dossier…</b> "
+    "(export HTML + CSV dans le dossier choisi).",
     "<b>Version 1.0.47 — Lot 3 : conclusions &amp; champs R&amp;D dans PDF, CLI dossier et viewer Windows :</b> "
     "(1) <b>Rapport PDF (<tt>exporters/pdf_report.py</tt>) :</b> ajout du bloc <i>Conclusion automatique</i> "
     "juste après le verdict, identique au HTML et au CLI (nom d’essai, fiabilité, throttling, températures clés, "

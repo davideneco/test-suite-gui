@@ -50,7 +50,8 @@ version graphique. **↑↓** choisir · **→ / Entrée** ouvrir ou modifier ·
 ./cli.py --info-report -s MA-MACHINE               # rapport « informations système », sans aucun test
 ./cli.py --diff ref.html proto.html                # compare 2+ rapports (.json/.html) — « Qui est mieux ? » + HTML
 ./cli.py --diff ./dossier_essais/                  # compare tous les derniers essais d'un dossier
-./cli.py --diff a.json b.json c.json --diff-out .  # dossier de sortie explicite pour le rapport HTML comparatif
+./cli.py --diff ./dossier_essais/ --diff-all       # compare tous les rapports sans dédupliquer par nom d'essai
+./cli.py --diff a.json b.json --diff-out . --diff-csv diff.csv --diff-json diff.json
 ```
 
 ## Un seul rapport par démarrage de la machine (session)
@@ -96,9 +97,9 @@ Un fichier JSON dans `suites/` (livré avec le logiciel) ou `~/.benchsuite/suite
 | `{"pause": secondes}` | temps de refroidissement |
 
 ## Traçabilité
-`--client`, `--operator`, `--order`, `--serial`, `--model`, `--ambient`, `--fan`. Le modèle et le n° de série sont détectés via DMI
-(`/sys/class/dmi/id`, sinon `sudo -n dmidecode`). Les résultats sont rangés :
-`~/BenchmarkResults/<client>/<n° de série>/<date>_<séquence>/` (rapports CSV/JSON/PDF/HTML, dmesg, `state.json`).
+`--client`, `--operator`, `--order`, `--serial`, `--chassis-serial`, `--board-serial`, `--board-product`, `--model`, `--ambient`, `--fan`, `--cover {Fermé,Ouvert}`, `--hw-changes "…"`.
+Le modèle, la carte mère et les numéros de série (système / châssis / CM) sont détectés automatiquement par enchaînement : `/sys/class/dmi/id` → `sudo -n dmidecode` → **IPMI FRU** (Builtin FRU ID 0) → `hostname`. Les résultats sont rangés :
+`~/BenchmarkResults/<client>/<n° de série>/<date>_<séquence>/` (fichiers `<nom_système>_AAAAMMJJ_HHMMSS.{csv,json,pdf,html}`, `_dmesg.txt`, `state.json`).
 
 ## Reprise après crash / coupure
 L'état est écrit après chaque test (`state.json`) et un point de contrôle toutes les 30 s pendant un test.

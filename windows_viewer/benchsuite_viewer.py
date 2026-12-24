@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VIEWER_VERSION = "1.0.47"
+VIEWER_VERSION = "1.0.48"
 DB_SCHEMA_VERSION = 1
 IGNORED_FILES = {"benchsuite.db", "benchsuite.db-wal", "benchsuite.db-shm", "benchsuite.db-journal"}
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
@@ -3206,9 +3206,13 @@ function viewerSummarizePayload(p, customName, color) {{
   }});
 
   const results = Array.isArray(payload.results) ? payload.results : [];
+  const testDurations = {{}};
   results.forEach(r => {{
     if (!r || typeof r !== "object") return;
     const rname = String(r.name || "Test");
+    const rk = rname.trim().toLowerCase();
+    const durV = _vcmpToNum(r.duration_s);
+    if (rk) {{ if (durV !== null && durV > 0) testDurations[rk] = Math.max(testDurations[rk] || 0, Math.round(durV * 10) / 10); else if (!(rk in testDurations)) testDurations[rk] = 0; }}
     const st = String(r.status || "").toLowerCase().trim();
     if (st === "ok") okCount++;
     else if (st === "error" || st === "failed") {{ failed++; addFault("fail_" + rname, "échec « " + rname + " »"); }}
@@ -3307,6 +3311,7 @@ function viewerSummarizePayload(p, customName, color) {{
   const gl = snap.gpus || snap.gpu;
   if (Array.isArray(gl)) {{ for (const g of gl) {{ if (g && typeof g === "object" && (g.pilote || g.driver || g.driver_version)) {{ gpuDrv = String(g.pilote || g.driver || g.driver_version); break; }} }} }}
 
+  const ambRaw = String(meta.ambient_temp || "").trim();
   return {{
     name,
     color: color || "#ff6600",
@@ -3319,8 +3324,10 @@ function viewerSummarizePayload(p, customName, color) {{
     faultDetails,
     temps,
     powers,
+    ambientTempC: _vcmpToNum(ambRaw),
+    testDurations,
     context: {{
-      ambient_temp: String(meta.ambient_temp || "").trim(),
+      ambient_temp: ambRaw,
       fan_speed: String(meta.fan_speed || "").trim(),
       chassis_cover: String(meta.chassis_cover || "").trim(),
       hw_changes: String(meta.hw_changes || "").trim(),
@@ -3406,13 +3413,15 @@ function renderCompareConclusionPanel() {{
   }}
 
   const base = (ranking.length === 2 && winner === ref) ? runnerUp : (winner === ref ? runnerUp : ref);
+  const hasAmbNorm = (winner.ambientTempC !== null && base.ambientTempC !== null);
   const tKeys = Array.from(new Set(Object.keys(winner.temps).concat(Object.keys(base.temps)))).sort((a, b) => _vcmpSensorPriority(a) - _vcmpSensorPriority(b) || a.localeCompare(b));
   const tDeltas = tKeys.map(k => {{
     const va = (k in winner.temps) ? winner.temps[k] : null;
     const vb = (k in base.temps) ? base.temps[k] : null;
     const d = (va !== null && vb !== null) ? (va - vb) : null;
+    const dn = (hasAmbNorm && va !== null && vb !== null) ? ((va - winner.ambientTempC) - (vb - base.ambientTempC)) : null;
     const st = d === null ? "na" : (d <= -VCMP_NEUTRAL_TEMP_C ? "better" : (d >= VCMP_NEUTRAL_TEMP_C ? "worse" : "neutral"));
-    return {{ label: _vcmpSensorLabel(k), va, vb, d, st }};
+    return {{ label: _vcmpSensorLabel(k), va, vb, d, dn, st }};
   }}).filter(x => x.d !== null);
 
   const bits = [];
@@ -3440,6 +3449,27 @@ function renderCompareConclusionPanel() {{
     const vals = sums.filter(s => s.context[fld]).map(s => ({{ n: s.name, v: s.context[fld] }}));
     if (new Set(vals.map(x => x.v.toLowerCase())).size > 1) warns.push(ttl + " : " + vals.map(x => x.n + " (« " + x.v + " »)").join(" vs ") + ".");
   }});
+  const testSets = sums.map(s => Object.keys(s.testDurations || {{}})).filter(a => a.length > 0);
+  if (testSets.length >= 2) {{
+    const unionT = Array.from(new Set(testSets.flat())).sort();
+    const commonT = unionT.filter(k => testSets.every(ts => ts.includes(k)));
+    if (commonT.length !== unionT.length) {{
+      const mp = [];
+      sums.forEach(s => {{
+        const sk = Object.keys(s.testDurations || {{}});
+        const miss = unionT.filter(k => !sk.includes(k));
+        if (miss.length) mp.push(s.name + " sans " + miss.slice(0, 3).join(", "));
+      }});
+      if (mp.length) warns.push("Tests exécutés différents : " + mp.join(" ; ") + ".");
+    }}
+    commonT.forEach(tk => {{
+      const durs = sums.map(s => ({{ n: s.name, d: (s.testDurations || {{}})[tk] || 0 }})).filter(x => x.d > 0);
+      if (durs.length >= 2) {{
+        const lo = Math.min(...durs.map(x => x.d)), hi = Math.max(...durs.map(x => x.d));
+        if (lo > 0 && (hi - lo) > 30 && (hi - lo) / lo > 0.2) warns.push("Durée différente pour « " + tk + " » : " + durs.map(x => x.n + " (" + Math.round(x.d) + " s)").join(" vs ") + ".");
+      }}
+    }});
+  }}
 
   let html = '<h3 style="margin:0 0 8px">' + (tied ? "⚖ Essais équivalents" : "🏆 Conclusion comparative : Qui est mieux ?") + '</h3>';
   html += '<p style="margin:0 0 10px;line-height:1.5">' + esc(headline) + '</p>';
@@ -3454,12 +3484,13 @@ function renderCompareConclusionPanel() {{
   }});
   html += '</tbody></table>';
   if (tDeltas.length) {{
-    html += '<p style="margin:12px 0 6px;color:var(--muted);font-size:12px">Écarts thermiques : <b>' + esc(winner.name) + '</b> vs <b>' + esc(base.name) + '</b> (zone neutre &lt; ' + _vcmpFmtNum(VCMP_NEUTRAL_TEMP_C) + ' °C)</p>';
-    html += '<table><thead><tr><th>Capteur</th><th>' + esc(winner.name) + '</th><th>' + esc(base.name) + '</th><th>Écart (ΔT)</th></tr></thead><tbody>';
+    const ambNote = hasAmbNorm ? " · colonne « ramené à l'ambiante » = (Tmax − Tamb) comparé (indicatif)" : "";
+    html += '<p style="margin:12px 0 6px;color:var(--muted);font-size:12px">Écarts thermiques : <b>' + esc(winner.name) + '</b> vs <b>' + esc(base.name) + '</b> (zone neutre &lt; ' + _vcmpFmtNum(VCMP_NEUTRAL_TEMP_C) + ' °C' + ambNote + ')</p>';
+    html += '<table><thead><tr><th>Capteur</th><th>' + esc(winner.name) + '</th><th>' + esc(base.name) + '</th><th>Écart (ΔT)</th>' + (hasAmbNorm ? "<th>ΔT ramené à l'ambiante</th>" : "") + '</tr></thead><tbody>';
     tDeltas.forEach(x => {{
       const pcls = x.st === "better" ? "p-ok" : (x.st === "worse" ? "p-bad" : "p-muted");
       const tag = x.st === "better" ? "plus froid" : (x.st === "worse" ? "plus chaud" : "équivalent");
-      html += '<tr><td>' + esc(x.label) + '</td><td>' + _vcmpFmtNum(x.va) + ' °C</td><td>' + _vcmpFmtNum(x.vb) + ' °C</td><td><span class="pill ' + pcls + '">' + esc(_vcmpFmtDelta(x.d, "°C")) + '</span> <small style="color:var(--muted)">' + tag + '</small></td></tr>';
+      html += '<tr><td>' + esc(x.label) + '</td><td>' + _vcmpFmtNum(x.va) + ' °C</td><td>' + _vcmpFmtNum(x.vb) + ' °C</td><td><span class="pill ' + pcls + '">' + esc(_vcmpFmtDelta(x.d, "°C")) + '</span> <small style="color:var(--muted)">' + tag + '</small></td>' + (hasAmbNorm ? '<td>' + (x.dn !== null ? esc(_vcmpFmtDelta(x.dn, "°C")) : "—") + '</td>' : "") + '</tr>';
     }});
     html += '</tbody></table>';
   }}

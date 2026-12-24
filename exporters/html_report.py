@@ -1835,7 +1835,7 @@ function initVerdictAndAlerts(){
 function currentNoteMap(){const out={};document.querySelectorAll('[data-note-index]').forEach(el=>{out[el.dataset.noteIndex]=readEditorText(el)});return out}
 function applyNoteMap(notes){document.querySelectorAll('[data-note-index]').forEach(el=>{const i=+el.dataset.noteIndex;if(notes&&Object.prototype.hasOwnProperty.call(notes,i))writeEditorText(el,notes[i]||'');if(payload.results&&payload.results[i])payload.results[i].notes=readEditorText(el)})}
 function safeFileSlug(s){return String(s||'').trim().replace(/[^A-Za-z0-9_.-]+/g,'_').replace(/^[._-]+|[._-]+$/g,'').slice(0,60)||'benchsuite_report'}
-function bindNoteEditors(){let stored={};try{stored=JSON.parse(localStorage.getItem(NOTE_STORAGE_KEY)||'{}')}catch(e){stored={}};applyNoteMap(stored);try{const savedSummary=localStorage.getItem(SUMMARY_STORAGE_KEY);if(savedSummary!==null)applyReportSummary(savedSummary)}catch(e){}const sumEd=document.getElementById('reportSummaryEditor');if(sumEd){sumEd.addEventListener('input',()=>{payload.report_summary=readEditorText(sumEd);try{localStorage.setItem(SUMMARY_STORAGE_KEY,payload.report_summary)}catch(e){}const st=document.getElementById('reportSummaryStatus');if(st)st.textContent=hasSummaryEdit()?'· Modifiée (non enregistrée dans le fichier)':'';updateJsonDump()})}const hwEd=document.getElementById('hwChangesEditor');const HW_KEY=SUMMARY_STORAGE_KEY+'_hw';if(hwEd){try{const savedHw=localStorage.getItem(HW_KEY);if(savedHw!==null){writeEditorText(hwEd,savedHw);if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=savedHw}}catch(e){}hwEd.addEventListener('input',()=>{if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=readEditorText(hwEd);try{localStorage.setItem(HW_KEY,payload.metadata.hw_changes)}catch(e){}const st=document.getElementById('hwChangesStatus');if(st)st.textContent='· Modifiée (non enregistrée dans le fichier)';updateJsonDump()})}document.querySelectorAll('[data-note-index]').forEach(el=>{el.addEventListener('input',()=>{const i=+el.dataset.noteIndex;if(payload.results&&payload.results[i])payload.results[i].notes=readEditorText(el);try{localStorage.setItem(NOTE_STORAGE_KEY,JSON.stringify(currentNoteMap()))}catch(e){}updateJsonDump()})});updateJsonDump()}
+function bindNoteEditors(){let stored={};try{stored=JSON.parse(localStorage.getItem(NOTE_STORAGE_KEY)||'{}')}catch(e){stored={}};applyNoteMap(stored);try{const savedSummary=localStorage.getItem(SUMMARY_STORAGE_KEY);if(savedSummary!==null)applyReportSummary(savedSummary)}catch(e){}const sumEd=document.getElementById('reportSummaryEditor');if(sumEd){sumEd.addEventListener('input',()=>{payload.report_summary=readEditorText(sumEd);try{localStorage.setItem(SUMMARY_STORAGE_KEY,payload.report_summary)}catch(e){}const st=document.getElementById('reportSummaryStatus');if(st)st.textContent=hasSummaryEdit()?'· Modifiée (non enregistrée dans le fichier)':'';updateJsonDump()})}const hwEd=document.getElementById('hwChangesEditor');const HW_KEY=SUMMARY_STORAGE_KEY+'_hw';if(hwEd){try{const savedHw=localStorage.getItem(HW_KEY);if(savedHw!==null){writeEditorText(hwEd,savedHw);if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=savedHw;if(typeof refreshAutoConclusionBox==='function')refreshAutoConclusionBox()}}catch(e){}hwEd.addEventListener('input',()=>{if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=readEditorText(hwEd);try{localStorage.setItem(HW_KEY,payload.metadata.hw_changes)}catch(e){}const st=document.getElementById('hwChangesStatus');if(st)st.textContent='· Modifiée (non enregistrée dans le fichier)';if(typeof refreshAutoConclusionBox==='function')refreshAutoConclusionBox();if(typeof renderCompareTable==='function'&&typeof compareReports!=='undefined'&&compareReports.length>=2)renderCompareTable();updateJsonDump()})}document.querySelectorAll('[data-note-index]').forEach(el=>{el.addEventListener('input',()=>{const i=+el.dataset.noteIndex;if(payload.results&&payload.results[i])payload.results[i].notes=readEditorText(el);try{localStorage.setItem(NOTE_STORAGE_KEY,JSON.stringify(currentNoteMap()))}catch(e){}updateJsonDump()})});updateJsonDump()}
 function downloadHtmlWithNotes(){applyNoteMap(currentNoteMap());const sumEd=document.getElementById('reportSummaryEditor');if(sumEd)payload.report_summary=readEditorText(sumEd);const hwEd=document.getElementById('hwChangesEditor');if(hwEd){if(!payload.metadata)payload.metadata={};payload.metadata.hw_changes=readEditorText(hwEd)}const exportPayload=JSON.parse(JSON.stringify(payload));if(hasAnyVerdictOrAlertEdits())exportPayload.verdict_edit_ts=Date.now();if(hasSummaryEdit())exportPayload.summary_edit_ts=Date.now();const doc=document.documentElement.cloneNode(true),payloadEl=doc.querySelector('#payload');if(payloadEl)payloadEl.textContent=JSON.stringify(exportPayload).replace(/<\//g,'<\\/');const docSumEd=doc.querySelector('#reportSummaryEditor');if(docSumEd)writeEditorText(docSumEd,exportPayload.report_summary||'');const docSumSt=doc.querySelector('#reportSummaryStatus');if(docSumSt)docSumSt.textContent='';const docHwEd=doc.querySelector('#hwChangesEditor');if(docHwEd)writeEditorText(docHwEd,(exportPayload.metadata&&exportPayload.metadata.hw_changes)||'');const docHwSt=doc.querySelector('#hwChangesStatus');if(docHwSt)docHwSt.textContent='';const mf=doc.querySelector('#manualConformeForm');if(mf)mf.style.display='none';const srp=doc.querySelector('#seriesRenamePanel');if(srp){srp.style.display='none';srp.innerHTML=''}doc.querySelectorAll('[data-os]').forEach(el=>{el.setAttribute('style',el.dataset.os);el.removeAttribute('data-os')});doc.querySelectorAll('[data-note-index]').forEach(el=>{const i=+el.dataset.noteIndex;writeEditorText(el,(exportPayload.results&&exportPayload.results[i]&&exportPayload.results[i].notes)||'')});const blob=new Blob(['<!DOCTYPE html>\n'+doc.outerHTML],{type:'text/html;charset=utf-8'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);const baseSlug=safeFileSlug((exportPayload.metadata&&exportPayload.metadata.system_name)||(exportPayload.system&&exportPayload.system.name));a.download=(hasAnyVerdictOrAlertEdits()||hasSummaryEdit()||!!hwEd)?(baseSlug+'_modifie.html'):(baseSlug+'_notes.html');document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},0);const btn=document.getElementById('downloadEditedHtml');if(btn){const orig=btn.textContent;btn.textContent='✅ HTML enregistré';setTimeout(()=>{btn.textContent=orig},2000)}}
 document.getElementById('downloadEditedHtml')?.addEventListener('click',downloadHtmlWithNotes);
 const HAS_CHART=typeof Chart!=='undefined';
@@ -2266,11 +2266,17 @@ function summarizeReportForCompare(rep,ri){
   });
 
   const results=Array.isArray(p.results)?p.results:[];
+  const testDurations={};
+  let okCount=0;
   results.forEach(r=>{
     if(!r||typeof r!=='object')return;
     const rname=String(r.name||'Test');
+    const rk=rname.trim().toLowerCase();
+    const durV=cmpToNum(r.duration_s);
+    if(rk){if(durV!==null&&durV>0)testDurations[rk]=Math.max(testDurations[rk]||0,Math.round(durV*10)/10);else if(!(rk in testDurations))testDurations[rk]=0;}
     const st=String(r.status||'').toLowerCase().trim();
-    if(st==='error'||st==='failed'){failed++;addFault('fail_'+rname,'échec « '+rname+' »');}
+    if(st==='ok')okCount++;
+    else if(st==='error'||st==='failed'){failed++;addFault('fail_'+rname,'échec « '+rname+' »');}
     const m=(r.metrics&&typeof r.metrics==='object')?r.metrics:{};
     if(m.fault_aborted){critHw++;addFault('abort_'+rname,'arrêt sur panne « '+rname+' »');}
     ['hardware_events','fault_events'].forEach(ek=>{
@@ -2370,18 +2376,23 @@ function summarizeReportForCompare(rep,ri){
   let gpuDrv='';
   const gl=snap.gpus||snap.gpu;
   if(Array.isArray(gl)){for(const g of gl){if(g&&typeof g==='object'&&(g.pilote||g.driver||g.driver_version)){gpuDrv=String(g.pilote||g.driver||g.driver_version);break;}}}
+  const ambRaw=String(meta.ambient_temp||'').trim();
   return {
     name,
     color:REPORT_COLORS[ri%REPORT_COLORS.length],
-    verdictLabel:String(vObj.label||(crit>0?'NON CONFORME':((throttle>0||warn>0)?'À VÉRIFIER':'CONFORME'))),
+    benchCount:results.length,
+    okCount,
+    verdictLabel:String(vObj.label||(crit>0?'NON CONFORME':((throttle>0||warn>0)?'À VÉRIFIER':(okCount>0?'CONFORME':'NON ÉVALUÉ')))),
     criticalErrors:crit,
     warningErrors:warn,
     throttleEvents:throttle,
     faultDetails,
     temps,
     powers,
+    ambientTempC:cmpToNum(ambRaw),
+    testDurations,
     context:{
-      ambient_temp:String(meta.ambient_temp||'').trim(),
+      ambient_temp:ambRaw,
       fan_speed:String(meta.fan_speed||'').trim(),
       chassis_cover:String(meta.chassis_cover||'').trim(),
       hw_changes:String(meta.hw_changes||'').trim(),
@@ -2392,6 +2403,46 @@ function summarizeReportForCompare(rep,ri){
       gpu_driver:gpuDrv.trim()
     }
   };
+}
+
+function refreshAutoConclusionBox(){
+  const box=document.getElementById('autoConclusionBox');
+  if(!box)return;
+  const s=summarizeReportForCompare({payload,customName:(payload.metadata&&payload.metadata.system_name)||(payload.system&&payload.system.name)},0);
+  const parts=[];
+  let cls='cmp-card-muted',icon='ℹ';
+  if(s.criticalErrors>0){
+    cls='cmp-card-bad';icon='⛔';
+    parts.push('Essai « '+s.name+' » : NON FIABLE ('+s.criticalErrors+' erreur(s) / anomalie(s)'+(s.faultDetails.length?' : '+s.faultDetails.slice(0,3).join(', '):'')+').');
+  }else if(s.throttleEvents>0||s.warningErrors>0){
+    cls='cmp-card-warn';icon='⚠';
+    const iss=[];
+    if(s.throttleEvents>0)iss.push(s.throttleEvents+' événement(s) de throttling');
+    if(s.warningErrors>0)iss.push(s.warningErrors+' avertissement(s) matériel(s)');
+    parts.push('Essai « '+s.name+' » : À VÉRIFIER ('+iss.join(', ')+').');
+  }else if(s.okCount>0){
+    cls='cmp-card-ok';icon='✓';
+    parts.push('Essai « '+s.name+' » : STABLE — '+s.okCount+'/'+s.benchCount+' test(s) OK, 0 erreur matérielle, 0 throttling.');
+  }else{
+    parts.push('Essai « '+s.name+' » : non évalué (aucun test terminé).');
+  }
+  const tKeys=Object.keys(s.temps).sort((a,b)=>cmpSensorPriority(a)-cmpSensorPriority(b)||a.localeCompare(b));
+  if(tKeys.length)parts.push('Temp. max : '+tKeys.slice(0,4).map(k=>cmpSensorLabel(k)+' '+cmpFmtNum(s.temps[k])+' °C').join(', ')+'.');
+  const pKeys=Object.keys(s.powers).sort((a,b)=>cmpSensorPriority(a)-cmpSensorPriority(b)||a.localeCompare(b));
+  if(pKeys.length)parts.push('Puissance : '+pKeys.slice(0,3).map(k=>cmpSensorLabel(k)+' '+cmpFmtNum(s.powers[k],0)+' W').join(', ')+'.');
+  const cb=[];
+  if(s.context.ambient_temp)cb.push('ambiante '+s.context.ambient_temp);
+  if(s.context.fan_speed)cb.push('ventilation '+s.context.fan_speed);
+  if(s.context.chassis_cover)cb.push('capot '+s.context.chassis_cover);
+  if(cb.length)parts.push('Conditions : '+cb.join(', ')+'.');
+  if(s.context.hw_changes){
+    let sh=s.context.hw_changes.replace(/\n/g,' / ').trim();
+    if(sh.length>140)sh=sh.slice(0,137)+'…';
+    parts.push('Modifs matériel : '+sh+'.');
+  }
+  box.className='card auto-conclusion-card '+cls;
+  const h=box.querySelector('h2');if(h)h.textContent=icon+' Conclusion automatique';
+  const p=box.querySelector('p');if(p)p.textContent=parts.join(' ');
 }
 
 function cmpMeanDelta(a,b){
@@ -2432,6 +2483,7 @@ function renderCompareConclusion(){
   }
 
   const base=(ranking.length===2&&winner===ref)?runnerUp:(winner===ref?runnerUp:ref);
+  const hasAmbNorm=(winner.ambientTempC!==null&&base.ambientTempC!==null);
   const tKeys=Array.from(new Set(Object.keys(winner.temps).concat(Object.keys(base.temps)))).sort((a,b)=>{
     const pa=cmpSensorPriority(a),pb=cmpSensorPriority(b);
     return pa!==pb?pa-pb:a.localeCompare(b);
@@ -2440,8 +2492,9 @@ function renderCompareConclusion(){
     const va=winner.temps[k]!==undefined?winner.temps[k]:null;
     const vb=base.temps[k]!==undefined?base.temps[k]:null;
     const d=(va!==null&&vb!==null)?(va-vb):null;
+    const dn=(hasAmbNorm&&va!==null&&vb!==null)?((va-winner.ambientTempC)-(vb-base.ambientTempC)):null;
     const st=d===null?'na':(d<=-CMP_NEUTRAL_TEMP_C?'better':(d>=CMP_NEUTRAL_TEMP_C?'worse':'neutral'));
-    return {key:k,label:cmpSensorLabel(k),va,vb,d,st};
+    return {key:k,label:cmpSensorLabel(k),va,vb,d,dn,st};
   });
 
   const bits=[];
@@ -2473,6 +2526,27 @@ function renderCompareConclusion(){
       warns.push(ttl+' : '+vals.map(x=>x.n+' (« '+x.v+' »)').join(' vs ')+'.');
     }
   });
+  const testSets=sums.map(s=>Object.keys(s.testDurations||{})).filter(a=>a.length>0);
+  if(testSets.length>=2){
+    const unionT=Array.from(new Set(testSets.flat())).sort();
+    const commonT=unionT.filter(k=>testSets.every(ts=>ts.includes(k)));
+    if(commonT.length!==unionT.length){
+      const mp=[];
+      sums.forEach(s=>{
+        const sk=Object.keys(s.testDurations||{});
+        const miss=unionT.filter(k=>!sk.includes(k));
+        if(miss.length)mp.push(s.name+' sans '+miss.slice(0,3).join(', '));
+      });
+      if(mp.length)warns.push('Tests exécutés différents : '+mp.join(' ; ')+'.');
+    }
+    commonT.forEach(tk=>{
+      const durs=sums.map(s=>({n:s.name,d:(s.testDurations||{})[tk]||0})).filter(x=>x.d>0);
+      if(durs.length>=2){
+        const lo=Math.min(...durs.map(x=>x.d)),hi=Math.max(...durs.map(x=>x.d));
+        if(lo>0&&(hi-lo)>30&&(hi-lo)/lo>0.2)warns.push('Durée différente pour « '+tk+' » : '+durs.map(x=>x.n+' ('+Math.round(x.d)+' s)').join(' vs ')+'.');
+      }
+    });
+  }
 
   const cardCls=tied?'cmp-card-warn':'cmp-card-ok';
   const title=tied?'⚖ Essais équivalents':'🏆 Conclusion comparative : Qui est mieux ?';
@@ -2490,12 +2564,13 @@ function renderCompareConclusion(){
   html+='</tbody></table></div>';
   const visibleDeltas=tDeltas.filter(x=>x.d!==null);
   if(visibleDeltas.length){
-    html+='<p class="muted" style="margin:12px 0 4px">Écarts thermiques : <b>'+escapeHtml(winner.name)+'</b> vs <b>'+escapeHtml(base.name)+'</b> (zone neutre &lt; '+cmpFmtNum(CMP_NEUTRAL_TEMP_C)+' °C)</p>';
-    html+='<div style="overflow-x:auto"><table><thead><tr><th>Capteur</th><th>'+escapeHtml(winner.name)+'</th><th>'+escapeHtml(base.name)+'</th><th>Écart (ΔT)</th></tr></thead><tbody>';
+    const ambNote=hasAmbNorm?' · colonne « ramené à l\'ambiante » = (Tmax − Tamb) comparé (indicatif)':'';
+    html+='<p class="muted" style="margin:12px 0 4px">Écarts thermiques : <b>'+escapeHtml(winner.name)+'</b> vs <b>'+escapeHtml(base.name)+'</b> (zone neutre &lt; '+cmpFmtNum(CMP_NEUTRAL_TEMP_C)+' °C'+ambNote+')</p>';
+    html+='<div style="overflow-x:auto"><table><thead><tr><th>Capteur</th><th>'+escapeHtml(winner.name)+'</th><th>'+escapeHtml(base.name)+'</th><th>Écart (ΔT)</th>'+(hasAmbNorm?'<th>ΔT ramené à l\'ambiante</th>':'')+'</tr></thead><tbody>';
     visibleDeltas.forEach(x=>{
       const pcls=x.st==='better'?'cmp-ok':(x.st==='worse'?'cmp-bad':'cmp-muted');
       const tag=x.st==='better'?'plus froid':(x.st==='worse'?'plus chaud':'équivalent');
-      html+='<tr><td>'+escapeHtml(x.label)+'</td><td>'+cmpFmtNum(x.va)+' °C</td><td>'+cmpFmtNum(x.vb)+' °C</td><td><span class="cmp-pill '+pcls+'">'+escapeHtml(cmpFmtDelta(x.d,'°C'))+'</span> <span class="muted">'+tag+'</span></td></tr>';
+      html+='<tr><td>'+escapeHtml(x.label)+'</td><td>'+cmpFmtNum(x.va)+' °C</td><td>'+cmpFmtNum(x.vb)+' °C</td><td><span class="cmp-pill '+pcls+'">'+escapeHtml(cmpFmtDelta(x.d,'°C'))+'</span> <span class="muted">'+tag+'</span></td>'+(hasAmbNorm?'<td>'+(x.dn!==null?escapeHtml(cmpFmtDelta(x.dn,'°C')):'—')+'</td>':'')+'</tr>';
     });
     html+='</tbody></table></div>';
   }

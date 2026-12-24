@@ -375,6 +375,110 @@ global.localStorage = {getItem:()=>null,setItem:_noop};
                 chk = subprocess.run(["node", "--check", js_path], capture_output=True, text=True, timeout=15)
                 self.assertEqual(chk.returncode, 0, msg=chk.stderr)
 
+    def test_ambient_normalized_delta_and_test_duration_warnings(self):
+        ref = _make_payload("Ref_22C", gpu0_hotspot=88.0, cpu0_temp=70.0, ambient_temp="22 °C")
+        ref["results"][0]["duration_s"] = 300.0
+        pro = _make_payload("Proto_26C", gpu0_hotspot=86.0, cpu0_temp=69.0, ambient_temp="26 °C")
+        pro["results"][0]["duration_s"] = 1800.0
+        pro["results"].append({"name": "stress-ng CPU", "category": "CPU", "status": "ok", "duration_s": 300.0, "metrics": {}})
+
+        comp = compare.compare_reports([("Ref_22C", ref), ("Proto_26C", pro)])
+        self.assertTrue(comp["ambient_norm_available"])
+        hs = next(d for d in comp["temp_deltas"] if d["key"] == "gpu0_hotspot")
+        # Mesuré : 86 - 88 = -2.0 °C ; ramené à l'ambiante : (86-26) - (88-22) = 60 - 66 = -6.0 °C
+        self.assertEqual(hs["delta"], -2.0)
+        self.assertEqual(hs["delta_norm"], -6.0)
+        warns = " | ".join(comp["context_warnings"])
+        self.assertIn("Température ambiante", warns)
+        self.assertIn("Tests exécutés différents", warns)
+        self.assertIn("Durée différente", warns)
+        txt = compare.render_comparison_text(comp)
+        self.assertIn("ramené à l'ambiante : −6,0 °C", txt)
+        html_doc = compare.render_comparison_html(comp)
+        self.assertIn("ramené à l'ambiante", html_doc)
+        csv_txt = compare.render_comparison_csv(comp)
+        self.assertIn("ecart_thermique;GPU 0 hotspot;Proto_26C;86.00;88.00;-2.00;-6.00;better", csv_txt)
+
+    def test_cli_build_meta_lot1_and_diff_all_csv_json(self):
+        import cli as cli_mod
+
+        parser = cli_mod.build_parser()
+        args = parser.parse_args([
+            "--sysname", "Proto_X",
+            "--chassis-serial", "CH-1",
+            "--board-serial", "MB-2",
+            "--board-product", "X13DEI-T",
+            "--cover", "Ouvert",
+            "--hw-changes", "Pad 3 mm GPU0",
+        ])
+        meta = cli_mod.build_meta(args, {"vendor": "2CRSi", "model": "OctoPus"})
+        self.assertEqual(meta["chassis_serial"], "CH-1")
+        self.assertEqual(meta["board_serial"], "MB-2")
+        self.assertEqual(meta["board_product"], "X13DEI-T")
+        self.assertEqual(meta["chassis_cover"], "Ouvert")
+        self.assertEqual(meta["hw_changes"], "Pad 3 mm GPU0")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Deux runs portant le même system_name : --diff-all doit les comparer tous les deux
+            r1 = _make_payload("MemeNom", gpu0_hotspot=90.0, ambient_temp="22 °C")
+            r1["exported_at"] = "2026-12-01T10:00:00"
+            r2 = _make_payload("MemeNom", gpu0_hotspot=82.0, ambient_temp="22 °C")
+            r2["exported_at"] = "2026-12-02T10:00:00"
+            with open(os.path.join(tmp, "run1.json"), "w", encoding="utf-8") as f:
+                json.dump(r1, f)
+            with open(os.path.join(tmp, "run2.json"), "w", encoding="utf-8") as f:
+                json.dump(r2, f)
+            j_out = os.path.join(tmp, "diff.json")
+            c_out = os.path.join(tmp, "diff.csv")
+            cli_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cli.py")
+            proc = subprocess.run(
+                [sys.executable, cli_path, "--diff", tmp, "--diff-all", "--diff-json", j_out, "--diff-csv", c_out, "--no-export"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("−8,0 °C", proc.stdout)
+            self.assertTrue(os.path.isfile(j_out))
+            self.assertTrue(os.path.isfile(c_out))
+            with open(j_out, encoding="utf-8") as f:
+                data_j = json.load(f)
+            self.assertEqual(len(data_j["ranking"]), 2)
+
+    def test_reexport_html_preserves_lot1_metadata(self):
+        from exporters.html_report import reexport_html
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = BenchmarkResult(
+                name="gpu-burn", category="GPU", score=10.0, unit="TFLOPS",
+                duration_s=30.0, raw_output="OK", status="ok",
+                metrics={"gpu0_temp_hotspot_max_c": 83.0},
+            )
+            src = export_html(
+                [res],
+                tmp,
+                report_meta={
+                    "system_name": "Proto_Reexport",
+                    "board_product": "X13DEI-T",
+                    "chassis_serial": "CH-77",
+                    "board_serial": "MB-88",
+                    "chassis_cover": "Ouvert",
+                    "hw_changes": "PTM7950 CPU0",
+                },
+                system_info_data={},
+            )
+            dst = os.path.join(tmp, "optimise.html")
+            reexport_html(src, dst)
+            reloaded = compare.load_report_payload(dst)
+            m = reloaded["metadata"]
+            self.assertEqual(m["board_product"], "X13DEI-T")
+            self.assertEqual(m["chassis_serial"], "CH-77")
+            self.assertEqual(m["board_serial"], "MB-88")
+            self.assertEqual(m["chassis_cover"], "Ouvert")
+            self.assertEqual(m["hw_changes"], "PTM7950 CPU0")
+            with open(dst, encoding="utf-8") as f:
+                self.assertIn('id="autoConclusionBox"', f.read())
+
 
 if __name__ == "__main__":
     unittest.main()

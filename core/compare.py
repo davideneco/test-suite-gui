@@ -437,10 +437,18 @@ def summarize_report(payload: dict, custom_name: str = "") -> Dict[str, Any]:
             _add_fault_detail(f"throttle_gpu{gi}", f"throttling GPU {gi}")
 
     # 2. Parcours de chaque résultat de benchmark
+    test_durations: Dict[str, float] = {}
     for r in results:
         if not isinstance(r, dict):
             continue
         rname = str(r.get("name") or "Test")
+        dur_v = _to_float(r.get("duration_s"))
+        rk = rname.strip().lower()
+        if rk:
+            if dur_v is not None and dur_v > 0:
+                test_durations[rk] = max(test_durations.get(rk, 0.0), round(dur_v, 1))
+            else:
+                test_durations.setdefault(rk, 0.0)
         st = str(r.get("status") or "").lower().strip()
         if st in ("error", "failed"):
             failed_tests.append(rname)
@@ -579,6 +587,8 @@ def summarize_report(payload: dict, custom_name: str = "") -> Dict[str, Any]:
         else:
             verdict_status = "NA"
 
+    ctx = _extract_context(payload)
+    amb_c = _to_float(ctx.get("ambient_temp"))
     return {
         "name": name,
         "exported_at": str(payload.get("exported_at") or ""),
@@ -595,7 +605,9 @@ def summarize_report(payload: dict, custom_name: str = "") -> Dict[str, Any]:
         "verdict_label": str(verdict_obj.get("label") or _VERDICT_FR.get(verdict_status, verdict_status)),
         "temps": temps,
         "powers": powers,
-        "context": _extract_context(payload),
+        "ambient_temp_c": amb_c,
+        "test_durations": test_durations,
+        "context": ctx,
     }
 
 
@@ -700,6 +712,29 @@ def _check_context_warnings(summaries: List[Dict[str, Any]]) -> List[str]:
             desc = " vs ".join(f"{n} (« {v} »)" for n, v in seen.items())
             warnings.append(f"{title} : {desc}.")
 
+    # Tests différents ou durées fortement hétérogènes (ex. chauffe 5 min vs 30 min)
+    all_tests = [set((s.get("test_durations") or {}).keys()) for s in summaries if s.get("test_durations")]
+    if len(all_tests) >= 2:
+        union_t = set().union(*all_tests)
+        common_t = set.intersection(*all_tests)
+        if union_t != common_t:
+            missing_parts = []
+            for s in summaries:
+                s_keys = set((s.get("test_durations") or {}).keys())
+                diff_missing = sorted(union_t - s_keys)
+                if diff_missing:
+                    missing_parts.append(f"{s['name']} sans {', '.join(diff_missing[:3])}")
+            if missing_parts:
+                warnings.append("Tests exécutés différents : " + " ; ".join(missing_parts) + ".")
+        for tk in sorted(common_t):
+            durs = [(s["name"], s["test_durations"][tk]) for s in summaries if s["test_durations"].get(tk, 0) > 0]
+            if len(durs) >= 2:
+                lo = min(d for _, d in durs)
+                hi = max(d for _, d in durs)
+                if lo > 0 and (hi - lo) > 30.0 and (hi - lo) / lo > 0.20:
+                    desc = " vs ".join(f"{n} ({d:.0f} s)" for n, d in durs)
+                    warnings.append(f"Durée différente pour « {tk} » : {desc}.")
+
     return warnings
 
 
@@ -791,11 +826,17 @@ def compare_reports(items: List[Tuple[str, dict]]) -> Dict[str, Any]:
 
     temp_deltas: List[Dict[str, Any]] = []
     power_deltas: List[Dict[str, Any]] = []
+    amb_w = winner.get("ambient_temp_c") if base_for_deltas is not None else None
+    amb_b = base_for_deltas.get("ambient_temp_c") if base_for_deltas is not None else None
+    ambient_norm_available = (amb_w is not None and amb_b is not None)
     if base_for_deltas is not None and winner is not base_for_deltas:
         for k in sorted(set(winner["temps"]) | set(base_for_deltas["temps"]), key=_sensor_priority):
             va = winner["temps"].get(k)
             vb = base_for_deltas["temps"].get(k)
             delta = (va - vb) if (va is not None and vb is not None) else None
+            w_rise = (va - amb_w) if (va is not None and amb_w is not None) else None
+            b_rise = (vb - amb_b) if (vb is not None and amb_b is not None) else None
+            delta_norm = (w_rise - b_rise) if (w_rise is not None and b_rise is not None) else None
             if delta is None:
                 status = "na"
             elif delta <= -NEUTRAL_TEMP_DELTA_C:
@@ -811,6 +852,9 @@ def compare_reports(items: List[Tuple[str, dict]]) -> Dict[str, Any]:
                 "winner_val": va,
                 "ref_val": vb,
                 "delta": round(delta, 2) if delta is not None else None,
+                "winner_rise": round(w_rise, 2) if w_rise is not None else None,
+                "ref_rise": round(b_rise, 2) if b_rise is not None else None,
+                "delta_norm": round(delta_norm, 2) if delta_norm is not None else None,
                 "status": status,
             })
 
@@ -902,6 +946,7 @@ def compare_reports(items: List[Tuple[str, dict]]) -> Dict[str, Any]:
         "ranking": ranking,
         "temp_deltas": temp_deltas,
         "power_deltas": power_deltas,
+        "ambient_norm_available": ambient_norm_available,
         "context_warnings": context_warnings,
         "conclusion_text": conclusion_text,
         "bullet_lines": bullet_lines,
@@ -930,9 +975,12 @@ def render_comparison_text(comp: Dict[str, Any]) -> str:
             if d["delta"] is None:
                 continue
             tag = {"better": "MIEUX", "worse": "PLUS CHAUD", "neutral": "équivalent"}.get(d["status"], "")
+            norm_txt = ""
+            if d.get("delta_norm") is not None:
+                norm_txt = f" | ramené à l'ambiante : {_fmt_delta(d['delta_norm'], '°C')}"
             lines.append(
                 f"  - {d['label']:<20} {_fmt_num(d['winner_val'])} °C vs {_fmt_num(d['ref_val'])} °C  "
-                f"({_fmt_delta(d['delta'], '°C')})  [{tag}]"
+                f"({_fmt_delta(d['delta'], '°C')})  [{tag}]{norm_txt}"
             )
 
     if comp["power_deltas"]:
@@ -956,6 +1004,76 @@ def render_comparison_text(comp: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_comparison_csv(comp: Dict[str, Any], out_path: str = "") -> str:
+    """Exporte la synthèse comparative (classement, écarts ΔT / ΔT_amb / ΔW, contexte) en CSV UTF-8."""
+    import csv
+    import io
+
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(["section", "rang_ou_capteur", "essai_ou_gagnant", "valeur_1_ou_verdict", "valeur_2_ou_erreurs", "ecart_ou_throttling", "ecart_ambiante_ou_conditions", "statut_ou_modifs"])
+    for i, s in enumerate(comp["ranking"], 1):
+        cond_bits = []
+        if s["context"].get("ambient_temp"):
+            cond_bits.append(f"amb={s['context']['ambient_temp']}")
+        if s["context"].get("fan_speed"):
+            cond_bits.append(f"fan={s['context']['fan_speed']}")
+        if s["context"].get("chassis_cover"):
+            cond_bits.append(f"capot={s['context']['chassis_cover']}")
+        w.writerow([
+            "classement",
+            i,
+            s["name"],
+            s["verdict_label"],
+            s["critical_errors"],
+            s["throttle_events"],
+            " | ".join(cond_bits),
+            s["context"].get("hw_changes", ""),
+        ])
+    for d in comp["temp_deltas"]:
+        w.writerow([
+            "ecart_thermique",
+            d["label"],
+            comp["winner"]["name"],
+            "" if d["winner_val"] is None else f"{d['winner_val']:.2f}",
+            "" if d["ref_val"] is None else f"{d['ref_val']:.2f}",
+            "" if d["delta"] is None else f"{d['delta']:.2f}",
+            "" if d.get("delta_norm") is None else f"{d['delta_norm']:.2f}",
+            d["status"],
+        ])
+    for d in comp["power_deltas"]:
+        w.writerow([
+            "puissance",
+            d["label"],
+            comp["winner"]["name"],
+            "" if d["winner_val"] is None else f"{d['winner_val']:.1f}",
+            "" if d["ref_val"] is None else f"{d['ref_val']:.1f}",
+            "" if d["delta"] is None else f"{d['delta']:.1f}",
+            "",
+            d["status"],
+        ])
+    for warn in comp["context_warnings"]:
+        w.writerow(["avertissement_contexte", "", "", warn, "", "", "", ""])
+    txt = buf.getvalue()
+    if out_path:
+        parent = os.path.dirname(os.path.abspath(out_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(txt)
+    return txt
+
+
+def export_comparison_json(comp: Dict[str, Any], out_path: str) -> str:
+    """Enregistre la comparaison structurée en JSON UTF-8."""
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(comp, f, ensure_ascii=False, indent=2)
+    return out_path
+
+
 def default_comparison_filename(comp: Dict[str, Any], dt: Optional[datetime] = None) -> str:
     """Nom de fichier standardisé incluant les noms des essais comparés."""
     when = dt or datetime.now()
@@ -969,6 +1087,7 @@ def render_comparison_html(comp: Dict[str, Any], out_path: str = "") -> str:
     winner = comp["winner"]
     base = comp.get("base")
     tied = comp["tied"]
+    has_amb_norm = bool(comp.get("ambient_norm_available"))
 
     banner_color = "#f9e2af" if tied else "#a6e3a1"
     banner_icon = "⚖" if tied else "🏆"
@@ -1003,12 +1122,17 @@ def render_comparison_html(comp: Dict[str, Any], out_path: str = "") -> str:
         cls = {"better": "ok", "worse": "bad", "neutral": "muted"}.get(d["status"], "muted")
         d_txt = _fmt_delta(d["delta"], "°C") if d["delta"] is not None else "—"
         tag = {"better": "plus froid", "worse": "plus chaud", "neutral": "équivalent", "na": "non commun"}.get(d["status"], "")
+        amb_td = ""
+        if has_amb_norm:
+            dn = d.get("delta_norm")
+            amb_td = f"<td>{_html.escape(_fmt_delta(dn, '°C')) if dn is not None else '—'}</td>"
         delta_rows.append(
             "<tr>"
             f"<td>{_html.escape(d['label'])}</td>"
             f"<td>{_fmt_num(d['winner_val'])} °C</td>"
             f"<td>{_fmt_num(d['ref_val'])} °C</td>"
             f"<td><span class='pill pill-{cls}'>{_html.escape(d_txt)}</span> <span class='muted'>{_html.escape(tag)}</span></td>"
+            f"{amb_td}"
             "</tr>"
         )
 
@@ -1041,14 +1165,16 @@ def render_comparison_html(comp: Dict[str, Any], out_path: str = "") -> str:
     base_name = base["name"] if base else "—"
     delta_section = ""
     if delta_rows:
+        amb_th = "<th>ΔT ramené à l'ambiante <span class='muted'>(indicatif)</span></th>" if has_amb_norm else ""
+        amb_note = " · Colonne « ramené à l'ambiante » = (T<sub>max</sub> − T<sub>amb</sub>) comparé (indicatif, ne modifie pas le classement)." if has_amb_norm else ""
         delta_section = (
             "<div class='card'>"
             f"<h2>Écarts thermiques — {_html.escape(winner['name'])} vs {_html.escape(base_name)}</h2>"
-            f"<p class='muted'>Zone neutre : &lt; {_fmt_num(NEUTRAL_TEMP_DELTA_C)} °C (traité comme équivalent).</p>"
+            f"<p class='muted'>Zone neutre : &lt; {_fmt_num(NEUTRAL_TEMP_DELTA_C)} °C (traité comme équivalent).{amb_note}</p>"
             "<table><thead><tr><th>Capteur</th>"
             f"<th>{_html.escape(winner['name'])}</th>"
             f"<th>{_html.escape(base_name)}</th>"
-            "<th>Écart (ΔT)</th></tr></thead>"
+            f"<th>Écart (ΔT)</th>{amb_th}</tr></thead>"
             f"<tbody>{''.join(delta_rows)}</tbody></table></div>"
         )
     power_section = ""

@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.47"
+VERSION    = "1.0.48"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -1969,6 +1969,12 @@ class ResultsPage(Gtk.Box):
         btn_new_srv.connect("clicked", self._reset_for_new_server)
         meta_actions.append(btn_new_srv)
 
+        btn_dup_var = Gtk.Button(label="🧬 Dupliquer en variante")
+        btn_dup_var.set_tooltip_text("Conserve le serveur, les séries et l'ambiance, passe le nom en _v2/_v3 et vide les modifications physiques pour l'essai suivant")
+        btn_dup_var.add_css_class("btn-soft")
+        btn_dup_var.connect("clicked", self._duplicate_as_variant)
+        meta_actions.append(btn_dup_var)
+
         meta_actions.append(Gtk.Box(hexpand=True))
 
         btn_save_name = Gtk.Button(label="💾 Enregistrer maintenant")
@@ -1978,6 +1984,13 @@ class ResultsPage(Gtk.Box):
 
         meta_card.append(meta_actions)
         self.append(meta_card)
+
+        self._live_conclusion_lbl = Gtk.Label()
+        self._live_conclusion_lbl.set_halign(Gtk.Align.START)
+        self._live_conclusion_lbl.set_wrap(True)
+        self._live_conclusion_lbl.set_margin_bottom(4)
+        self._live_conclusion_lbl.set_visible(False)
+        self.append(self._live_conclusion_lbl)
 
         self._loading_meta = False
 
@@ -2099,6 +2112,7 @@ class ResultsPage(Gtk.Box):
             save_report_meta(meta)
             if hasattr(self, "_meta_status_lbl"):
                 self._meta_status_lbl.set_markup('<span foreground="#a6e3a1">✓ Enregistré</span>')
+            self._refresh_live_conclusion()
         except Exception as e:
             if hasattr(self, "_meta_status_lbl"):
                 self._meta_status_lbl.set_markup(f'<span foreground="#f38ba8">⚠ Erreur : {GLib.markup_escape_text(str(e)[:40])}</span>')
@@ -2143,6 +2157,58 @@ class ResultsPage(Gtk.Box):
         }
         self._apply_meta_to_form(new_meta)
         self._flush_autosave()
+
+    def _duplicate_as_variant(self, _):
+        """Duplique la fiche courante pour une nouvelle variante R&D (_v2, _v3…) sans ressaisir le serveur."""
+        import re as _re
+        cur = self._get_meta()
+        self._prev_meta = dict(cur)
+        self._btn_restore_meta.set_sensitive(True)
+        base_name = cur.get("system_name", "").strip() or "Essai"
+        m = _re.match(r"^(.*)_v(\d+)$", base_name)
+        next_name = f"{m.group(1)}_v{int(m.group(2)) + 1}" if m else f"{base_name}_v2"
+        new_meta = dict(cur)
+        new_meta["system_name"] = next_name
+        new_meta["hw_changes"] = ""
+        self._apply_meta_to_form(new_meta)
+        self._flush_autosave()
+        if hasattr(self, "_meta_status_lbl"):
+            self._meta_status_lbl.set_markup(
+                f'<span foreground="#a6e3a1">✓ Variante créée : {GLib.markup_escape_text(next_name)}</span>'
+            )
+
+    def _refresh_live_conclusion(self):
+        """Met à jour le bandeau compact « Conclusion automatique » en direct dans l'onglet Résultats."""
+        lbl = getattr(self, "_live_conclusion_lbl", None)
+        if lbl is None:
+            return
+        if not self._results:
+            lbl.set_visible(False)
+            return
+        try:
+            from core.compare import format_single_conclusion, summarize_report
+            payload = {
+                "metadata": self._get_meta(),
+                "system": {"name": self._get_meta().get("system_name") or "Essai"},
+                "results": [r.to_dict() for r in self._results],
+            }
+            s = summarize_report(payload)
+            txt = format_single_conclusion(payload)
+            if s["critical_errors"] > 0:
+                color, icon = "#f38ba8", "⛔"
+            elif s["throttle_events"] > 0 or s["warning_errors"] > 0:
+                color, icon = "#f9e2af", "⚠"
+            elif s["ok_count"] > 0:
+                color, icon = "#a6e3a1", "✓"
+            else:
+                color, icon = "#94a3b8", "ℹ"
+            lbl.set_markup(
+                f'<span foreground="{color}" weight="bold">{icon} Conclusion en direct :</span> '
+                f'{GLib.markup_escape_text(txt)}'
+            )
+            lbl.set_visible(True)
+        except Exception:
+            lbl.set_visible(False)
 
     def _restore_prev_meta(self, _):
         if not self._prev_meta:
@@ -2222,6 +2288,7 @@ class ResultsPage(Gtk.Box):
         self._results.append(r)
         self._store.append(ResultWrapper(r))
         self._sync_buttons()
+        self._refresh_live_conclusion()
 
     def _on_sel(self, sel, *_):
         item = sel.get_selected_item()
@@ -2243,6 +2310,7 @@ class ResultsPage(Gtk.Box):
         self._results = []; self._store.remove_all(); self._det_buf.set_text("")
         self._set_notes_text("")
         self._sync_buttons()
+        self._refresh_live_conclusion()
 
     def _delete_selected(self, _):
         if self._selection is None:
@@ -2258,6 +2326,7 @@ class ResultsPage(Gtk.Box):
         if self._store.get_n_items():
             self._selection.set_selected(min(pos, self._store.get_n_items() - 1))
         self._sync_buttons()
+        self._refresh_live_conclusion()
 
     def _set_notes_text(self, text: str):
         if self._notes_buf is None:
@@ -2347,6 +2416,10 @@ class HistoryPage(Gtk.Box):
         self._btn_compare_ab.set_tooltip_text("Comparer 2 rapports (.json / .html) ou plus et générer la conclusion « Qui est mieux ? »")
         self._btn_compare_ab.connect("clicked", self._compare_ab)
         top.append(self._btn_compare_ab)
+        self._btn_compare_dir = Gtk.Button(label="📁 Comparer dossier…")
+        self._btn_compare_dir.set_tooltip_text("Comparer automatiquement tous les derniers essais contenus dans un dossier de prototypes")
+        self._btn_compare_dir.connect("clicked", self._compare_folder)
+        top.append(self._btn_compare_dir)
         self._btn_export = Gtk.Button(label="Export HTML (tout)")
         self._btn_export.add_css_class("btn-csv")
         self._btn_export.connect("clicked", self._export_html)
@@ -2449,6 +2522,7 @@ class HistoryPage(Gtk.Box):
         self._btn_all.set_sensitive(n > 0)
         self._btn_clear_all.set_sensitive(n > 0 and not self._busy)
         self._btn_compare_ab.set_sensitive(not self._busy)
+        self._btn_compare_dir.set_sensitive(not self._busy)
 
     def _confirm(self, title: str, markup: str, ok_label: str, on_ok):
         """Petite fenêtre de confirmation (Annuler / action)."""
@@ -2640,6 +2714,95 @@ class HistoryPage(Gtk.Box):
                 GLib.idle_add(done, cmp_mod.render_comparison_text(comp), out_path, "")
             except Exception as e:
                 GLib.idle_add(done, "", "", f"{type(e).__name__} : {e}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _compare_folder(self, _btn):
+        """Ouvre un sélecteur de dossier pour comparer tous les derniers rapports BenchSuite qu'il contient."""
+        if self._busy:
+            return
+        if hasattr(Gtk, "FileDialog"):
+            dlg = Gtk.FileDialog(title="Choisir un dossier de rapports BenchSuite à comparer")
+
+            def on_done(dialog, res):
+                try:
+                    folder = dialog.select_folder_finish(res)
+                except Exception:
+                    return
+                p = folder.get_path() if folder else None
+                if p:
+                    self._run_compare_folder(p)
+
+            dlg.select_folder(self.win, None, on_done)
+            return
+
+        chooser = Gtk.FileChooserNative(
+            title="Choisir un dossier de rapports BenchSuite à comparer",
+            transient_for=self.win,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+            accept_label="Comparer",
+            cancel_label="Annuler",
+        )
+
+        def on_resp(dlg, resp):
+            p = None
+            if resp == Gtk.ResponseType.ACCEPT:
+                f = dlg.get_file()
+                p = f.get_path() if f else None
+            dlg.destroy()
+            if p:
+                self._run_compare_folder(p)
+
+        chooser.connect("response", on_resp)
+        chooser.show()
+
+    def _run_compare_folder(self, folder: str):
+        """Scanne un dossier dans un thread secondaire, compare les rapports trouvés et écrit HTML + CSV."""
+        self._busy = True
+        self._sync_buttons()
+        self._spinner.start()
+        self.win._set_status(f"Analyse comparative du dossier {folder}…")
+
+        def done(text, out_html, out_csv, err):
+            self._busy = False
+            self._spinner.stop()
+            self._sync_buttons()
+            if err:
+                self.win._set_status("Comparaison dossier : échec")
+                self.win._show_dialog("Comparaison dossier — erreur", err)
+            else:
+                self.win._set_status(f"Comparaison exportée : {out_html}")
+                body = text
+                if out_html:
+                    body += f"\n\nRapport HTML comparatif :\n{out_html}"
+                if out_csv:
+                    body += f"\nTableau CSV comparatif :\n{out_csv}"
+                self.win._show_dialog("⚖ Conclusion comparative du dossier", body)
+            return False
+
+        def work():
+            try:
+                from core import compare as cmp_mod
+                found = cmp_mod.collect_reports_from_dir(folder)
+                if len(found) < 2:
+                    GLib.idle_add(
+                        done, "", "", "",
+                        f"Au moins 2 rapports BenchSuite (.json ou .html) sont requis dans :\n{folder}\n\n"
+                        f"Trouvé(s) : {len(found)}.",
+                    )
+                    return
+                items = [(label, payload) for label, _fpath, payload in found]
+                comp = cmp_mod.compare_reports(items)
+                target_dir = folder if os.access(folder, os.W_OK) else OUTPUT_DIR
+                os.makedirs(target_dir, exist_ok=True)
+                stem = cmp_mod.default_comparison_filename(comp)
+                out_html = os.path.join(target_dir, stem)
+                out_csv = os.path.join(target_dir, os.path.splitext(stem)[0] + ".csv")
+                cmp_mod.render_comparison_html(comp, out_path=out_html)
+                cmp_mod.render_comparison_csv(comp, out_path=out_csv)
+                GLib.idle_add(done, cmp_mod.render_comparison_text(comp), out_html, out_csv, "")
+            except Exception as e:
+                GLib.idle_add(done, "", "", "", f"{type(e).__name__} : {e}")
 
         threading.Thread(target=work, daemon=True).start()
 
