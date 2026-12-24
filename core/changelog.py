@@ -2,6 +2,18 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.46 — conclusions automatiques &amp; comparaison A/B « Qui est mieux ? » :</b> "
+    "(1) <b>Conclusion automatique par rapport :</b> chaque rapport HTML affiche désormais un bandeau "
+    "<i>Conclusion automatique</i> sur le <i>Tableau de bord</i>, nommant explicitement votre essai "
+    "(stabilité, erreurs matérielles, throttling, températures clés, puissance, conditions et modifications physiques). "
+    "(2) <b>Moteur de comparaison A/B (<tt>core/compare.py</tt>) :</b> classe 2 rapports ou plus par priorité métier "
+    "(1. fiabilité / erreurs / pannes matérielles → 2. throttling &amp; avertissements → 3. écarts thermiques ΔT avec "
+    "<b>zone neutre &lt; 1,0 °C</b> pour éviter tout faux vainqueur sur du bruit capteur) et signale les écarts de contexte "
+    "(température ambiante &gt; 2 °C, ventilation, capot, modèle, carte mère, BIOS, CPU, pilote GPU). "
+    "(3) <b>CLI, HTML &amp; UI GTK4 :</b> nouvelle option <tt>./cli.py --diff ref.html proto.html [--diff-out dossier]</tt> "
+    "(verdict terminal + rapport HTML comparatif autonome), panneau interactif <i>Conclusion comparative : Qui est mieux ?</i> "
+    "dans l’onglet <i>Comparaison HTML</i> (mis à jour en direct si vous renommez les rapports), et bouton "
+    "<b>⚖ Comparer A/B…</b> dans l’onglet <i>Historique</i>.",
     "<b>Version 1.0.45 — menu latéral entièrement replié par défaut au lancement :</b> "
     "tous les groupes et sous-groupes du panneau de gauche (<i>CPU + RAM</i>, <i>Stockage</i>, <i>GPU</i>, <i>Réseau</i>, <i>Diagnostic</i>, <i>Rapports</i>) "
     "démarrent désormais <b>fermés</b> à l’ouverture de BenchSuite (<tt>main.py</tt>), sans dépendre d’un ancien état mémorisé. "

@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.45"
+VERSION    = "1.0.46"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -2343,6 +2343,10 @@ class HistoryPage(Gtk.Box):
         spacer = Gtk.Box(); spacer.set_hexpand(True); top.append(spacer)
         self._spinner = Gtk.Spinner()
         top.append(self._spinner)
+        self._btn_compare_ab = Gtk.Button(label="⚖ Comparer A/B…")
+        self._btn_compare_ab.set_tooltip_text("Comparer 2 rapports (.json / .html) ou plus et générer la conclusion « Qui est mieux ? »")
+        self._btn_compare_ab.connect("clicked", self._compare_ab)
+        top.append(self._btn_compare_ab)
         self._btn_export = Gtk.Button(label="Export HTML (tout)")
         self._btn_export.add_css_class("btn-csv")
         self._btn_export.connect("clicked", self._export_html)
@@ -2444,6 +2448,7 @@ class HistoryPage(Gtk.Box):
         self._btn_all.set_label("Tout désélectionner" if n and n_sel == n else "Tout sélectionner")
         self._btn_all.set_sensitive(n > 0)
         self._btn_clear_all.set_sensitive(n > 0 and not self._busy)
+        self._btn_compare_ab.set_sensitive(not self._busy)
 
     def _confirm(self, title: str, markup: str, ok_label: str, on_ok):
         """Petite fenêtre de confirmation (Annuler / action)."""
@@ -2529,6 +2534,113 @@ class HistoryPage(Gtk.Box):
                 except Exception:
                     log = ""
                 GLib.idle_add(done, "", f"{type(e).__name__} : {e}" + (f"\n\nDétail : {log}" if log else ""))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _compare_ab(self, _btn):
+        """Ouvre un sélecteur multi-fichiers (.json / .html) pour lancer une comparaison A/B."""
+        if self._busy:
+            return
+        flt = Gtk.FileFilter()
+        flt.set_name("Rapports BenchSuite (*.json, *.html)")
+        flt.add_pattern("*.json")
+        flt.add_pattern("*.html")
+        flt.add_pattern("*.htm")
+        if hasattr(Gtk, "FileDialog"):
+            dlg = Gtk.FileDialog(title="Sélectionner 2 rapports BenchSuite ou plus à comparer")
+            filters = Gio.ListStore(item_type=Gtk.FileFilter)
+            filters.append(flt)
+            dlg.set_filters(filters)
+
+            def on_done(dialog, res):
+                try:
+                    files = dialog.open_multiple_finish(res)
+                except Exception:
+                    return
+                paths = []
+                for i in range(files.get_n_items()):
+                    f = files.get_item(i)
+                    p = f.get_path() if f else None
+                    if p:
+                        paths.append(p)
+                if len(paths) < 2:
+                    self.win._show_dialog("Comparaison A/B", "Sélectionnez au moins 2 rapports (.json ou .html).")
+                    return
+                self._run_compare_ab(paths)
+
+            dlg.open_multiple(self.win, None, on_done)
+            return
+
+        chooser = Gtk.FileChooserNative(
+            title="Sélectionner 2 rapports BenchSuite ou plus à comparer",
+            transient_for=self.win,
+            action=Gtk.FileChooserAction.OPEN,
+            select_multiple=True,
+            accept_label="Comparer",
+            cancel_label="Annuler",
+        )
+        chooser.add_filter(flt)
+
+        def on_resp(dlg, resp):
+            paths = []
+            if resp == Gtk.ResponseType.ACCEPT:
+                files = dlg.get_files()
+                for i in range(files.get_n_items()):
+                    f = files.get_item(i)
+                    p = f.get_path() if f else None
+                    if p:
+                        paths.append(p)
+            dlg.destroy()
+            if paths:
+                if len(paths) < 2:
+                    self.win._show_dialog("Comparaison A/B", "Sélectionnez au moins 2 rapports (.json ou .html).")
+                else:
+                    self._run_compare_ab(paths)
+
+        chooser.connect("response", on_resp)
+        chooser.show()
+
+    def _run_compare_ab(self, paths):
+        """Compare les rapports sélectionnés dans un thread secondaire et affiche la conclusion."""
+        self._busy = True
+        self._sync_buttons()
+        self._spinner.start()
+        self.win._set_status(f"Comparaison A/B de {len(paths)} rapport(s)…")
+
+        def done(text, out_path, err):
+            self._busy = False
+            self._spinner.stop()
+            self._sync_buttons()
+            if err:
+                self.win._set_status("Comparaison A/B : échec")
+                self.win._show_dialog("Comparaison A/B — erreur", err)
+            else:
+                self.win._set_status(f"Comparaison A/B exportée : {out_path}")
+                body = text + (f"\n\nRapport HTML comparatif :\n{out_path}" if out_path else "")
+                self.win._show_dialog("⚖ Conclusion comparative : Qui est mieux ?", body)
+            return False
+
+        def work():
+            try:
+                from core import compare as cmp_mod
+                items = []
+                for path in paths:
+                    payload = cmp_mod.load_report_payload(path)
+                    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+                    sys_obj = payload.get("system") if isinstance(payload.get("system"), dict) else {}
+                    label = (
+                        str(meta.get("system_name") or "").strip()
+                        or str(sys_obj.get("name") or "").strip()
+                        or os.path.splitext(os.path.basename(path))[0]
+                    )
+                    items.append((label, payload))
+                comp = cmp_mod.compare_reports(items)
+                os.makedirs(OUTPUT_DIR, exist_ok=True)
+                out_path = os.path.join(OUTPUT_DIR, cmp_mod.default_comparison_filename(comp))
+                cmp_mod.render_comparison_html(comp, out_path=out_path)
+                GLib.idle_add(done, cmp_mod.render_comparison_text(comp), out_path, "")
+            except Exception as e:
+                GLib.idle_add(done, "", "", f"{type(e).__name__} : {e}")
+
         threading.Thread(target=work, daemon=True).start()
 
 

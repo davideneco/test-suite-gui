@@ -508,8 +508,10 @@ class TestExportsCliAndViewerFixes(unittest.TestCase):
         # Rapports doit être le dernier élément de inner : aucun bouton après son Revealer
         self.assertIs(inner.children[-1], rap_grp[1])
 
-        # Replier Rapports masque ses entrées et laisse le bas du menu vide sous RAPPORTS
+        # Depuis la v1.0.45, tous les groupes démarrent repliés ; un clic déplie puis replie Rapports
         rap_hdr, rap_rev, _ = rap_grp
+        self.assertFalse(rap_rev.get_reveal_child())
+        rap_hdr.handlers["clicked"][0](rap_hdr)
         self.assertTrue(rap_rev.get_reveal_child())
         rap_hdr.handlers["clicked"][0](rap_hdr)
         self.assertFalse(rap_rev.get_reveal_child())

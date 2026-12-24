@@ -158,6 +158,34 @@ def _hw_changes_html(hw_changes: str = "") -> str:
         '</div>'
     )
 
+
+def _auto_conclusion_html(payload: dict) -> str:
+    """Bloc de conclusion automatique (« Essai … : STABLE / À VÉRIFIER / NON FIABLE »)."""
+    try:
+        from core.compare import format_single_conclusion, summarize_report
+        s = summarize_report(payload)
+        txt = format_single_conclusion(payload)
+    except Exception:
+        return ""
+    if s["critical_errors"] > 0:
+        cls, icon = "cmp-card-bad", "⛔"
+    elif s["throttle_events"] > 0 or s["warning_errors"] > 0:
+        cls, icon = "cmp-card-warn", "⚠"
+    elif s["ok_count"] > 0:
+        cls, icon = "cmp-card-ok", "✓"
+    else:
+        cls, icon = "cmp-card-muted", "ℹ"
+    return (
+        f'<div class="card auto-conclusion-card {cls}" id="autoConclusionBox">'
+        f'<div class="note-head" style="margin-bottom:6px;flex-wrap:wrap">'
+        f'<h2 style="margin:0">{icon} Conclusion automatique</h2>'
+        f'<span class="muted">Basée sur la fiabilité, le throttling, les températures clés et le contexte saisi</span>'
+        f'</div>'
+        f'<p style="margin:0;line-height:1.55">{_html.escape(txt)}</p>'
+        f'</div>'
+    )
+
+
 def _pcie_links_html(r) -> str:
     """Bloc HTML « Liens PCIe pendant le test » d'un résultat ('' si aucun relevé)."""
     pl = (r.metrics or {}).get("pcie_links") if isinstance(getattr(r, "metrics", None), dict) else None
@@ -1427,6 +1455,17 @@ def export_html(results: List[BenchmarkResult], out_dir: str, report_meta: dict 
 .verdict-manual-note{font-size:12px;color:#a6e3a1;margin-top:4px;font-weight:600}
 .report-summary-card{margin-bottom:28px}
 .report-summary-editor{min-height:92px;background:#0b1220;border:1px solid var(--border-color);border-radius:8px;padding:10px 12px}
+.auto-conclusion-card{margin-bottom:20px}
+.compare-verdict-box{background:var(--bg-surface);border:1px solid var(--border-color);border-radius:12px;padding:16px 18px;margin-top:18px}
+.cmp-card-ok{border-color:#a6e3a1;background:rgba(166,227,161,0.06)}
+.cmp-card-bad{border-color:#f38ba8;background:rgba(243,139,168,0.07)}
+.cmp-card-warn{border-color:#f9e2af;background:rgba(249,226,175,0.07)}
+.cmp-card-muted{border-color:var(--border-color)}
+.cmp-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+.cmp-ok{background:rgba(166,227,161,0.14);color:#a6e3a1;border:1px solid rgba(166,227,161,0.4)}
+.cmp-bad{background:rgba(243,139,168,0.14);color:#f38ba8;border:1px solid rgba(243,139,168,0.4)}
+.cmp-warn{background:rgba(249,226,175,0.14);color:#f9e2af;border:1px solid rgba(249,226,175,0.4)}
+.cmp-muted{background:rgba(148,163,184,0.14);color:#cbd5e1;border:1px solid rgba(148,163,184,0.3)}
 @media print{.no-print,.alert-del-btn,.verdict-actions,.top-actions,.table-actions,.cmd-copy-btn,.manual-form{display:none!important}.report-summary-editor:empty:before{content:''}}
 </style></head><body>
 <script type="application/json" id="payload">%%PAYLOAD%%</script>
@@ -2134,9 +2173,339 @@ function compactRowsForReport(rep,ri){
   }];
 }
 
+const CMP_NEUTRAL_TEMP_C=1.0;
+const CMP_AMBIENT_WARN_C=2.0;
+
+function cmpToNum(v){
+  if(typeof v==='boolean'||v===null||v===undefined)return null;
+  if(typeof v==='number')return Number.isFinite(v)?v:null;
+  if(typeof v==='string'){
+    const m=v.trim().match(/-?\d+(?:[.,]\d+)?/);
+    if(m){const n=parseFloat(m[0].replace(',','.'));return Number.isFinite(n)?n:null;}
+  }
+  return null;
+}
+
+function cmpFmtNum(v,nd){
+  if(v===null||v===undefined||!Number.isFinite(v))return '—';
+  return v.toFixed(nd===undefined?1:nd).replace('.',',');
+}
+
+function cmpFmtDelta(v,unit,nd){
+  const sign=v>0?'+':(v<0?'−':'');
+  const d=nd===undefined?1:nd;
+  return (sign+Math.abs(v).toFixed(d)+' '+unit).replace('.',',');
+}
+
+function cmpSensorLabel(k){
+  let m=k.match(/^gpu(\d+)_(core|hotspot|vram|power)$/);
+  if(m){
+    const map={core:'cœur',hotspot:'hotspot',vram:'VRAM',power:'puissance'};
+    return 'GPU '+m[1]+' '+map[m[2]];
+  }
+  m=k.match(/^cpu(\d+)$/);
+  if(m)return 'CPU'+m[1];
+  if(k==='cpu')return 'CPU';
+  if(k==='cpu_power')return 'Puissance CPU';
+  if(k==='disk_max')return 'Stockage (max)';
+  m=k.match(/^(ssd|hdd)(\d+)$/);
+  if(m)return m[1].toUpperCase()+' '+m[2];
+  return k;
+}
+
+function cmpSensorPriority(k){
+  if(/^gpu\d+_hotspot$/.test(k))return 0;
+  if(/^gpu\d+_core$/.test(k))return 1;
+  if(/^gpu\d+_vram$/.test(k))return 2;
+  if(/^cpu\d*$/.test(k))return 3;
+  if(/^(ssd|hdd|disk)/.test(k))return 4;
+  if(/power/.test(k))return 5;
+  return 6;
+}
+
+function cmpSetMax(obj,k,v){
+  if(v===null||!Number.isFinite(v)||v<=-50||v>10000)return;
+  if(!(k in obj)||v>obj[k])obj[k]=Math.round(v*100)/100;
+}
+
+function cmpArrMax(arr){
+  if(!Array.isArray(arr)||!arr.length)return null;
+  let mx=null;
+  arr.forEach(x=>{const n=cmpToNum(x);if(n!==null&&(mx===null||n>mx))mx=n;});
+  return mx;
+}
+
+function cmpArrMean(arr){
+  if(!Array.isArray(arr)||!arr.length)return null;
+  let sum=0,cnt=0;
+  arr.forEach(x=>{const n=cmpToNum(x);if(n!==null){sum+=n;cnt++;}});
+  return cnt?sum/cnt:null;
+}
+
+function summarizeReportForCompare(rep,ri){
+  const p=(rep&&rep.payload)||{};
+  const meta=p.metadata||{};
+  const sys=p.system||{};
+  const snap=sys.snapshot_at_start||{};
+  const name=String((rep&&rep.customName)||meta.system_name||sys.name||(rep&&rep.label)||('Rapport '+(ri+1))).trim();
+  const temps={},powers={};
+  const faultDetails=[],seenFault={};
+  let failed=0,critHw=0,warnHw=0,throttle=0,nicErr=0,invFail=0,invWarn=0;
+  const addFault=(k,t)=>{if(!seenFault[k]&&faultDetails.length<6){seenFault[k]=true;faultDetails.push(t);}};
+
+  const tsum=(p.telemetry_summary&&Array.isArray(p.telemetry_summary.gpus))?p.telemetry_summary.gpus:[];
+  tsum.forEach(g=>{
+    if(!g||typeof g!=='object')return;
+    const gi=(g.gpu_index!==undefined&&g.gpu_index!==null)?g.gpu_index:0;
+    cmpSetMax(temps,'gpu'+gi+'_core',cmpToNum(g.temp_core_max_c));
+    cmpSetMax(temps,'gpu'+gi+'_hotspot',cmpToNum(g.temp_hotspot_max_c));
+    cmpSetMax(temps,'gpu'+gi+'_vram',cmpToNum(g.temp_vram_max_c));
+    const pw=cmpToNum(g.power_moy_w);
+    cmpSetMax(powers,'gpu'+gi+'_power',pw!==null?pw:cmpToNum(g.power_max_w));
+    if(g.throttle_detected||(cmpToNum(g.throttle_samples)||0)>0){throttle++;addFault('thr_g'+gi,'throttling GPU '+gi);}
+  });
+
+  const results=Array.isArray(p.results)?p.results:[];
+  results.forEach(r=>{
+    if(!r||typeof r!=='object')return;
+    const rname=String(r.name||'Test');
+    const st=String(r.status||'').toLowerCase().trim();
+    if(st==='error'||st==='failed'){failed++;addFault('fail_'+rname,'échec « '+rname+' »');}
+    const m=(r.metrics&&typeof r.metrics==='object')?r.metrics:{};
+    if(m.fault_aborted){critHw++;addFault('abort_'+rname,'arrêt sur panne « '+rname+' »');}
+    ['hardware_events','fault_events'].forEach(ek=>{
+      if(Array.isArray(m[ek]))m[ek].forEach(ev=>{
+        if(!ev||typeof ev!=='object')return;
+        const sev=String(ev.severity||ev.level||'critical').toLowerCase();
+        const lbl=(String(ev.category||ev.type||'panne matérielle')+' '+String(ev.device||'')).trim();
+        if(['critical','crit','fail','error','fatal'].includes(sev)){critHw++;addFault('ec_'+lbl,lbl);}
+        else{warnHw++;addFault('ew_'+lbl,lbl);}
+      });
+    });
+    const ne=cmpToNum(m.nic_hw_errors);
+    if(ne&&ne>0){nicErr+=Math.round(ne);addFault('nic',Math.round(ne)+' erreur(s) NIC');}
+    if(m.throttle_detected||m.cpu_throttle_detected){throttle++;addFault('thr_'+rname,'throttling sur « '+rname+' »');}
+
+    if(m.series&&typeof m.series==='object'){
+      Object.entries(m.series).forEach(([rk,arr])=>{
+        if(!Array.isArray(arr)||!arr.length)return;
+        const k=rk.toLowerCase().trim();
+        if(k==='t'||k==='time'||k==='series_t')return;
+        let mg=k.match(/^gpu(\d+)_(.+)$/);
+        if(mg){
+          const gi=mg[1],sub=mg[2],mx=cmpArrMax(arr);
+          if(mx===null)return;
+          if(sub.includes('hotspot')||sub.includes('junction'))cmpSetMax(temps,'gpu'+gi+'_hotspot',mx);
+          else if(sub.includes('vram')||sub.includes('mem_temp')||sub.includes('memory_temp'))cmpSetMax(temps,'gpu'+gi+'_vram',mx);
+          else if(sub.includes('temp')||sub.includes('core'))cmpSetMax(temps,'gpu'+gi+'_core',mx);
+          else if(sub.includes('power')||sub.includes('watt')){const mn=cmpArrMean(arr);cmpSetMax(powers,'gpu'+gi+'_power',mn!==null?mn:mx);}
+          return;
+        }
+        let mc=k.match(/^cpu(\d+).*temp/);
+        if(mc){cmpSetMax(temps,'cpu'+mc[1],cmpArrMax(arr));return;}
+        if((k.includes('cpu_temp')||k.includes('package_temp')||k.includes('tctl')||k.includes('tdie'))&&!k.includes('limit')){cmpSetMax(temps,'cpu',cmpArrMax(arr));return;}
+        if((k.includes('cpu')&&(k.includes('power')||k.includes('watt')))||k==='rapl_power_w'){const mn=cmpArrMean(arr);cmpSetMax(powers,'cpu_power',mn!==null?mn:cmpArrMax(arr));return;}
+        let ms=k.match(/^(ssd|hdd)(\d+).*temp/);
+        if(ms){cmpSetMax(temps,ms[1]+ms[2],cmpArrMax(arr));return;}
+        if((k.includes('disk')||k.includes('nvme')||k.includes('drive'))&&k.includes('temp')&&!k.includes('limit'))cmpSetMax(temps,'disk_max',cmpArrMax(arr));
+      });
+    }
+
+    Object.entries(m).forEach(([mk,mv])=>{
+      if(mk==='series')return;
+      const fv=cmpToNum(mv);
+      if(fv===null)return;
+      const kl=mk.toLowerCase();
+      let mg=kl.match(/^gpu(\d+)_(.+)$/);
+      if(mg){
+        const gi=mg[1],sub=mg[2];
+        if(sub.includes('throttle_samples')&&fv>0){throttle++;addFault('thr_g'+gi,'throttling GPU '+gi);}
+        else if(sub.includes('hotspot')&&sub.includes('max'))cmpSetMax(temps,'gpu'+gi+'_hotspot',fv);
+        else if((sub.includes('vram')||sub.includes('mem_temp'))&&sub.includes('max'))cmpSetMax(temps,'gpu'+gi+'_vram',fv);
+        else if((sub.includes('temp_core')||sub.includes('temp_max'))&&!sub.includes('limit'))cmpSetMax(temps,'gpu'+gi+'_core',fv);
+        else if(sub.includes('power_moy')||sub.includes('power_avg'))cmpSetMax(powers,'gpu'+gi+'_power',fv);
+        return;
+      }
+      let mc=kl.match(/^cpu(\d+)_temp(?:_max)?(?:_c)?$/);
+      if(mc)cmpSetMax(temps,'cpu'+mc[1],fv);
+      else if(['cpu_temp_max_c','cpu_temp_max','package_temp_max_c'].includes(kl))cmpSetMax(temps,'cpu',fv);
+      else if(['disk_temp_max_c','ssd_temp_max_c','hdd_temp_max_c'].includes(kl))cmpSetMax(temps,'disk_max',fv);
+      else if(['cpu_power_moy_w','cpu_power_avg_w','power_moy_w'].includes(kl))cmpSetMax(powers,'cpu_power',fv);
+      else if(kl==='temp_max_c'){
+        const catl=String(r.category||'').toLowerCase();
+        if(catl.includes('cpu'))cmpSetMax(temps,'cpu',fv);
+        else if(/stockage|storage|ssd|hdd|nvme/.test(catl))cmpSetMax(temps,'disk_max',fv);
+      }
+    });
+
+    if(m.inventory_diff&&Array.isArray(m.inventory_diff.findings)){
+      m.inventory_diff.findings.forEach(fi=>{
+        if(!fi||typeof fi!=='object')return;
+        const lvl=String(fi.level||'').toLowerCase();
+        if(lvl==='fail'){invFail++;addFault('if_'+String(fi.label||''),String(fi.label||'anomalie inventaire'));}
+        else if(lvl==='warn')invWarn++;
+      });
+    }
+  });
+
+  if(p.inventory_campaign&&Array.isArray(p.inventory_campaign.findings)){
+    p.inventory_campaign.findings.forEach(fi=>{
+      if(!fi||typeof fi!=='object')return;
+      const lvl=String(fi.level||'').toLowerCase();
+      const lbl=String(fi.label||'anomalie inventaire');
+      if(lvl==='fail'&&!seenFault['if_'+lbl]){invFail++;addFault('if_'+lbl,lbl);}
+      else if(lvl==='warn')invWarn++;
+    });
+  }
+
+  let crit=failed+critHw+(nicErr>0?1:0)+invFail;
+  const warn=warnHw+invWarn;
+  const vObj=(p.verdict&&typeof p.verdict==='object')?p.verdict:{};
+  const vStatus=String(vObj.status||'').toUpperCase();
+  if(vStatus==='FAIL'&&crit===0){crit=1;addFault('vfail','verdict global NON CONFORME');}
+  const bios=snap.bios;
+  const biosVer=(bios&&typeof bios==='object')?String(bios.version||bios.bios_version||''):String(bios||'');
+  const cpuS=snap.cpu;
+  const cpuModel=(cpuS&&typeof cpuS==='object')?String(cpuS.modele||cpuS.model||cpuS.name||''):String(cpuS||'');
+  let gpuDrv='';
+  const gl=snap.gpus||snap.gpu;
+  if(Array.isArray(gl)){for(const g of gl){if(g&&typeof g==='object'&&(g.pilote||g.driver||g.driver_version)){gpuDrv=String(g.pilote||g.driver||g.driver_version);break;}}}
+  return {
+    name,
+    color:REPORT_COLORS[ri%REPORT_COLORS.length],
+    verdictLabel:String(vObj.label||(crit>0?'NON CONFORME':((throttle>0||warn>0)?'À VÉRIFIER':'CONFORME'))),
+    criticalErrors:crit,
+    warningErrors:warn,
+    throttleEvents:throttle,
+    faultDetails,
+    temps,
+    powers,
+    context:{
+      ambient_temp:String(meta.ambient_temp||'').trim(),
+      fan_speed:String(meta.fan_speed||'').trim(),
+      chassis_cover:String(meta.chassis_cover||'').trim(),
+      hw_changes:String(meta.hw_changes||'').trim(),
+      model:String(meta.model||'').trim(),
+      board_product:String(meta.board_product||'').trim(),
+      bios:biosVer.trim(),
+      cpu_model:cpuModel.trim(),
+      gpu_driver:gpuDrv.trim()
+    }
+  };
+}
+
+function cmpMeanDelta(a,b){
+  const common=Object.keys(a.temps).filter(k=>k in b.temps);
+  if(!common.length)return {avg:null,common:[]};
+  const sum=common.reduce((acc,k)=>acc+(a.temps[k]-b.temps[k]),0);
+  return {avg:sum/common.length,common};
+}
+
+function renderCompareConclusion(){
+  if(compareReports.length<2)return '';
+  const sums=compareReports.map((rep,ri)=>summarizeReportForCompare(rep,ri));
+  const ref=sums[0];
+  const ranking=sums.slice().sort((a,b)=>{
+    if(a.criticalErrors!==b.criticalErrors)return a.criticalErrors-b.criticalErrors;
+    if(a.throttleEvents!==b.throttleEvents)return a.throttleEvents-b.throttleEvents;
+    if(a.warningErrors!==b.warningErrors)return a.warningErrors-b.warningErrors;
+    const da=cmpMeanDelta(a,ref).avg,db=cmpMeanDelta(b,ref).avg;
+    const va=da!==null?da:(Object.values(a.temps).length?Object.values(a.temps).reduce((x,y)=>x+y,0)/Object.values(a.temps).length:999);
+    const vb=db!==null?db:(Object.values(b.temps).length?Object.values(b.temps).reduce((x,y)=>x+y,0)/Object.values(b.temps).length:999);
+    if(Math.abs(va-vb)>0.01)return va-vb;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+  const winner=ranking[0],runnerUp=ranking[1];
+  let tied=false,reason='';
+  if(winner.criticalErrors!==runnerUp.criticalErrors)reason='fiabilité';
+  else if(winner.throttleEvents!==runnerUp.throttleEvents)reason='throttling';
+  else if(winner.warningErrors!==runnerUp.warningErrors)reason='avertissements';
+  else{
+    const md=cmpMeanDelta(winner,runnerUp);
+    if(md.avg!==null&&md.common.length){
+      const maxAbs=Math.max(...md.common.map(k=>Math.abs(winner.temps[k]-runnerUp.temps[k])));
+      if(Math.abs(md.avg)>=CMP_NEUTRAL_TEMP_C||maxAbs>=CMP_NEUTRAL_TEMP_C*1.5){
+        if(Math.abs(md.avg)>0.5)reason='température';
+        else tied=true;
+      }else tied=true;
+    }else tied=true;
+  }
+
+  const base=(ranking.length===2&&winner===ref)?runnerUp:(winner===ref?runnerUp:ref);
+  const tKeys=Array.from(new Set(Object.keys(winner.temps).concat(Object.keys(base.temps)))).sort((a,b)=>{
+    const pa=cmpSensorPriority(a),pb=cmpSensorPriority(b);
+    return pa!==pb?pa-pb:a.localeCompare(b);
+  });
+  const tDeltas=tKeys.map(k=>{
+    const va=winner.temps[k]!==undefined?winner.temps[k]:null;
+    const vb=base.temps[k]!==undefined?base.temps[k]:null;
+    const d=(va!==null&&vb!==null)?(va-vb):null;
+    const st=d===null?'na':(d<=-CMP_NEUTRAL_TEMP_C?'better':(d>=CMP_NEUTRAL_TEMP_C?'worse':'neutral'));
+    return {key:k,label:cmpSensorLabel(k),va,vb,d,st};
+  });
+
+  const bits=[];
+  if(!tied){
+    if(reason==='fiabilité')bits.push(winner.criticalErrors+' erreur(s) vs '+runnerUp.criticalErrors+' pour « '+runnerUp.name+' »');
+    else if(reason==='throttling')bits.push(winner.throttleEvents+' throttling vs '+runnerUp.throttleEvents+' pour « '+runnerUp.name+' »');
+    else if(reason==='avertissements')bits.push(winner.warningErrors+' avertissement(s) vs '+runnerUp.warningErrors+' pour « '+runnerUp.name+' »');
+    tDeltas.filter(x=>x.d!==null&&(x.st==='better'||x.st==='worse')).slice(0,4).forEach(x=>{
+      bits.push(cmpFmtDelta(x.d,'°C')+' sur '+x.label);
+    });
+    if(winner.criticalErrors===0)bits.push('0 erreur');
+    if(winner.throttleEvents===0)bits.push('0 throttling');
+  }
+  const headline=tied
+    ? 'Essais équivalents entre « '+winner.name+' » et « '+runnerUp.name+' » (écarts thermiques < '+cmpFmtNum(CMP_NEUTRAL_TEMP_C)+' °C, même niveau de fiabilité).'
+    : 'Meilleur essai : '+winner.name+' (vs '+runnerUp.name+')'+(bits.length?' — '+bits.join(', '):'')+'.';
+
+  const warns=[];
+  const amb=sums.filter(s=>s.context.ambient_temp).map(s=>({n:s.name,raw:s.context.ambient_temp,num:cmpToNum(s.context.ambient_temp)}));
+  if(amb.length>=2){
+    const nums=amb.filter(x=>x.num!==null).map(x=>x.num);
+    if(nums.length>=2&&(Math.max(...nums)-Math.min(...nums))>CMP_AMBIENT_WARN_C){
+      warns.push('Température ambiante différente (> '+CMP_AMBIENT_WARN_C+' °C) : '+amb.map(x=>x.n+' ('+x.raw+')').join(' vs ')+'.');
+    }
+  }
+  [['fan_speed','Ventilation différente'],['chassis_cover','État du capot châssis différent'],['model','Modèle de serveur différent'],['board_product','Carte mère différente'],['bios','Version BIOS différente'],['cpu_model','Modèle CPU différent'],['gpu_driver','Pilote GPU différent']].forEach(([fld,ttl])=>{
+    const vals=sums.filter(s=>s.context[fld]).map(s=>({n:s.name,v:s.context[fld]}));
+    if(new Set(vals.map(x=>x.v.toLowerCase())).size>1){
+      warns.push(ttl+' : '+vals.map(x=>x.n+' (« '+x.v+' »)').join(' vs ')+'.');
+    }
+  });
+
+  const cardCls=tied?'cmp-card-warn':'cmp-card-ok';
+  const title=tied?'⚖ Essais équivalents':'🏆 Conclusion comparative : Qui est mieux ?';
+  let html='<div class="compare-verdict-box '+cardCls+'"><h3 style="margin:0 0 8px">'+title+'</h3>';
+  html+='<p style="margin:0 0 10px;line-height:1.5">'+escapeHtml(headline)+'</p>';
+  if(warns.length){
+    html+='<div style="margin:10px 0;padding:10px 12px;border-radius:8px;border:1px solid #f9e2af;background:rgba(249,226,175,0.08)"><b>⚠ Avertissements de contexte</b><ul style="margin:6px 0 0 18px">'+warns.map(w=>'<li>'+escapeHtml(w)+'</li>').join('')+'</ul></div>';
+  }
+  html+='<div style="overflow-x:auto"><table><thead><tr><th>Rang</th><th>Essai</th><th>Verdict</th><th>Erreurs</th><th>Throttling</th><th>Modifs matériel</th></tr></thead><tbody>';
+  ranking.forEach((s,i)=>{
+    const pcls=s.criticalErrors>0?'cmp-bad':(s.throttleEvents>0?'cmp-warn':'cmp-ok');
+    const medal=tied?(i+1)+'.':(i===0?'🥇':(i===1?'🥈':(i+1)+'.'));
+    html+='<tr><td><b>'+medal+'</b></td><td><span class="report-badge"><span class="color-swatch" style="color:'+s.color+';background:'+s.color+'"></span>'+escapeHtml(s.name)+'</span></td><td><span class="cmp-pill '+pcls+'">'+escapeHtml(s.verdictLabel)+'</span></td><td>'+s.criticalErrors+'</td><td>'+s.throttleEvents+'</td><td>'+escapeHtml(s.context.hw_changes||'—')+'</td></tr>';
+  });
+  html+='</tbody></table></div>';
+  const visibleDeltas=tDeltas.filter(x=>x.d!==null);
+  if(visibleDeltas.length){
+    html+='<p class="muted" style="margin:12px 0 4px">Écarts thermiques : <b>'+escapeHtml(winner.name)+'</b> vs <b>'+escapeHtml(base.name)+'</b> (zone neutre &lt; '+cmpFmtNum(CMP_NEUTRAL_TEMP_C)+' °C)</p>';
+    html+='<div style="overflow-x:auto"><table><thead><tr><th>Capteur</th><th>'+escapeHtml(winner.name)+'</th><th>'+escapeHtml(base.name)+'</th><th>Écart (ΔT)</th></tr></thead><tbody>';
+    visibleDeltas.forEach(x=>{
+      const pcls=x.st==='better'?'cmp-ok':(x.st==='worse'?'cmp-bad':'cmp-muted');
+      const tag=x.st==='better'?'plus froid':(x.st==='worse'?'plus chaud':'équivalent');
+      html+='<tr><td>'+escapeHtml(x.label)+'</td><td>'+cmpFmtNum(x.va)+' °C</td><td>'+cmpFmtNum(x.vb)+' °C</td><td><span class="cmp-pill '+pcls+'">'+escapeHtml(cmpFmtDelta(x.d,'°C'))+'</span> <span class="muted">'+tag+'</span></td></tr>';
+    });
+    html+='</tbody></table></div>';
+  }
+  html+='</div>';
+  return html;
+}
+
 function renderCompareTable(){
   const rows=compareReports.flatMap((x,i)=>compactRowsForReport(x,i));
-  document.getElementById('compareOutput').innerHTML='<div class="table-header-flex" style="margin-top:20px;"><h3>Résumé comparatif</h3><div class="table-actions" data-html2canvas-ignore="true"><button class="action-btn" onclick="copyTableToImage(this, this.closest(\'#compareOutput\').querySelector(\'table\'))">📸 Image</button><button class="action-btn" onclick="copyTableToExcel(this, this.closest(\'#compareOutput\').querySelector(\'table\'))">📋 Excel</button></div></div><p class="muted">Les pastilles utilisent les mêmes couleurs que les courbes du graphique.</p><table><thead><tr><th>Rapport</th><th>Système</th><th>Benchmark</th><th>Statut</th><th>Durée</th><th>Métriques clés</th></tr></thead><tbody>'+rows.map(r=>'<tr><td><span class="report-badge"><span class="color-swatch" style="color:'+r.color+';background:'+r.color+'"></span>'+escapeHtml(r.report)+'</span></td><td>'+escapeHtml(r.system)+'</td><td>'+escapeHtml(r.bench)+'</td><td>'+escapeHtml(r.status)+'</td><td>'+escapeHtml(r.duration)+'</td><td>'+escapeHtml(r.metrics)+'</td></tr>').join('')+'</tbody></table>'
+  document.getElementById('compareOutput').innerHTML=renderCompareConclusion()+'<div class="table-header-flex" style="margin-top:20px;"><h3>Résumé comparatif</h3><div class="table-actions" data-html2canvas-ignore="true"><button class="action-btn" onclick="copyTableToImage(this, this.closest(\'#compareOutput\').querySelector(\'table.compare-summary-table\'))">📸 Image</button><button class="action-btn" onclick="copyTableToExcel(this, this.closest(\'#compareOutput\').querySelector(\'table.compare-summary-table\'))">📋 Excel</button></div></div><p class="muted">Les pastilles utilisent les mêmes couleurs que les courbes du graphique.</p><table class="compare-summary-table"><thead><tr><th>Rapport</th><th>Système</th><th>Benchmark</th><th>Statut</th><th>Durée</th><th>Métriques clés</th></tr></thead><tbody>'+rows.map(r=>'<tr><td><span class="report-badge"><span class="color-swatch" style="color:'+r.color+';background:'+r.color+'"></span>'+escapeHtml(r.report)+'</span></td><td>'+escapeHtml(r.system)+'</td><td>'+escapeHtml(r.bench)+'</td><td>'+escapeHtml(r.status)+'</td><td>'+escapeHtml(r.duration)+'</td><td>'+escapeHtml(r.metrics)+'</td></tr>').join('')+'</tbody></table>'
 }
 
 function renderNvbandwidthTab() {
@@ -2328,7 +2697,7 @@ benchOptions();compareBenchOptions();renderCompareReportControls();bindNoteEdito
         .replace("%%TITLE%%", _html.escape(payload["system"]["name"]))
         .replace("%%CHART_SCRIPTS%%", _chart_scripts_html())
         .replace("%%DIAGNOSTIC_BOX%%", _verdict_html(payload.get("verdict")) + diagnostic_html)
-        .replace("%%REPORT_SUMMARY_BOX%%", _report_summary_html(html_payload.get("report_summary", "")) + _hw_changes_html(meta_info.get("hw_changes", "")))
+        .replace("%%REPORT_SUMMARY_BOX%%", _auto_conclusion_html(payload) + _report_summary_html(html_payload.get("report_summary", "")) + _hw_changes_html(meta_info.get("hw_changes", "")))
         .replace("%%DEFAULT_THEME%%", _default_theme())
         .replace("%%PAYLOAD%%", data_json)
         .replace("%%SYSTEM%%", _html.escape(payload["system"]["name"]))

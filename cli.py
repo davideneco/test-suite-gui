@@ -50,7 +50,11 @@ def _is_light(argv) -> bool:
             return not (sys.stdin.isatty() and sys.stdout.isatty())      # sans terminal : seule l'aide s'affiche
         except Exception:
             return True
-    return argv[0] in _LIGHT_COMMANDS or (argv[0] in ("net", "reseau") and len(argv) > 1 and argv[1] in ("ports", "port", "cartes"))
+    return (
+        argv[0] in _LIGHT_COMMANDS
+        or argv[0] == "--diff"
+        or (argv[0] in ("net", "reseau") and len(argv) > 1 and argv[1] in ("ports", "port", "cartes"))
+    )
 
 
 # Codes couleurs ANSI pour le terminal
@@ -98,7 +102,7 @@ def print_banner():
  |  _ \\ / _ \\ '_ \\ / __| '_ \\ \\___ \\| | | | | __/ _ \\
  | |_) |  __/ | | | (__| | | | ___) | |_| | | ||  __/
  |____/ \\___|_| |_|\\___|_| |_||____/ \\__,_|_|\\__\\___|{TermColor.RESET}
-                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.45{TermColor.RESET}
+                                {TermColor.BOLD}{TermColor.rgb(34, 211, 238)}Version CLI (Headless) 1.0.46{TermColor.RESET}
 """
     print(banner)
 
@@ -833,6 +837,7 @@ def build_parser():
                 "  ./cli.py --suite recette_gpu --client ACME --order CMD-1234 --operator Operateur\n"
                 "  ./cli.py -b gpu_fryer -p gpu_fryer.time_s=120\n"
                 "  ./cli.py --info-report -s MA-MACHINE          # rapport infos système, sans aucun test\n"
+                "  ./cli.py --diff ref.html proto.html           # compare 2+ rapports (Qui est mieux ?) + export HTML\n"
                 "  ./cli.py --resume ~/BenchmarkResults/ACME/SN123/20260930_0923_recette_gpu\n"
                 "Codes de sortie : 0 OK · 1 échec d'un test · 2 panne matérielle · 3 erreur d'usage/préflight · 130 interrompu"))
 
@@ -849,12 +854,18 @@ def build_parser():
     group.add_argument("--optimize-html", metavar="FICHIER", nargs="+",
                        help="Régénère un ou plusieurs rapports HTML existants (même anciens, lourds) avec l'exporteur actuel : séries allégées, "
                             "ouverture rapide ; écrit <nom>_optimise.html à côté du fichier, l'original n'est pas modifié")
+    group.add_argument("--diff", metavar="FICHIER", nargs="+",
+                       help="Compare 2 rapports BenchSuite ou plus (.json ou .html) et affiche la conclusion « Qui est mieux ? » "
+                            "(priorité : fiabilité → throttling → ΔT avec zone neutre < 1 °C) + génère un rapport HTML comparatif")
     group.add_argument("--fleet", metavar="DOSSIER", help="Synthèse d'un lot de machines : dernier rapport de chaque machine, écarts vs médiane (CSV + HTML)")
     group.add_argument("--suite", metavar="ID|FICHIER", help="Lancer une séquence de tests (voir --suites)")
     group.add_argument("--resume", metavar="DOSSIER", help="Reprendre une campagne interrompue (crash, coupure, Ctrl-C)")
     group.add_argument("-a", "--all", action="store_true", help="Lancer tous les benchmarks du catalogue")
     group.add_argument("-b", "--bench", nargs="+", metavar="ID", help="Lancer un ou plusieurs benchmarks par identifiant")
     group.add_argument("-c", "--category", nargs="+", metavar="CAT", help="Lancer toutes les catégories indiquées (ex: GPU Stockage)")
+
+    parser.add_argument("--diff-out", default=None, metavar="DOSSIER",
+                        help="Dossier de sortie pour le rapport HTML généré par --diff (défaut : dossier du premier fichier)")
 
     parser.add_argument("-p", "--param", nargs="+", metavar="test_id.param=val",
                         help="Surcharger un paramètre (ex: gpu_fryer.time_s=120)")
@@ -940,6 +951,37 @@ def main(argv=None):
                 print(f"{TermColor.RED}✗{TermColor.RESET} {f} : {e}")
                 rc = 1
         return rc
+    if args.diff:
+        from core import compare as cmp_mod
+        if len(args.diff) < 2:
+            print(f"{TermColor.RED}Erreur : --diff attend au moins 2 rapports (.json ou .html).{TermColor.RESET}")
+            return EXIT_USAGE
+        loaded = []
+        for path in args.diff:
+            try:
+                payload = cmp_mod.load_report_payload(path)
+                meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+                sys_obj = payload.get("system") if isinstance(payload.get("system"), dict) else {}
+                label = (
+                    str(meta.get("system_name") or "").strip()
+                    or str(sys_obj.get("name") or "").strip()
+                    or os.path.splitext(os.path.basename(path))[0]
+                )
+                loaded.append((label, payload))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                print(f"{TermColor.RED}✗ Impossible de lire {path} : {exc}{TermColor.RESET}")
+                return EXIT_USAGE
+        comp = cmp_mod.compare_reports(loaded)
+        print(cmp_mod.render_comparison_text(comp))
+        if not args.no_export:
+            out_dir = args.diff_out or os.path.dirname(os.path.abspath(args.diff[0])) or "."
+            out_path = os.path.join(out_dir, cmp_mod.default_comparison_filename(comp))
+            try:
+                cmp_mod.render_comparison_html(comp, out_path=out_path)
+                print(f"\n{TermColor.GREEN}✓{TermColor.RESET} Rapport HTML comparatif : {out_path}")
+            except OSError as exc:
+                print(f"{TermColor.YELLOW}⚠ Impossible d'écrire {out_path} : {exc}{TermColor.RESET}")
+        return EXIT_OK
     if args.no_inventory:
         os.environ["BENCHSUITE_NO_INVENTORY"] = "1"     # aussi l'inventaire avant/après de chaque test
 
