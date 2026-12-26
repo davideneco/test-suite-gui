@@ -245,7 +245,8 @@ def apply_nvidia_changes(gpu_idx: int, changes: dict, pci_bus_id: str = "") -> "
     if not cmds:
         return {}, ""
     try:
-        res = run_elevated([sys.executable, "-c", _APPLY_SCRIPT, json.dumps(cmds)], timeout=60)
+        from core.resources import get_system_python
+        res = run_elevated([get_system_python(), "-c", _APPLY_SCRIPT, json.dumps(cmds)], timeout=60)
     except subprocess.TimeoutExpired:
         return {}, "Délai d'authentification ou d'exécution dépassé."
     except Exception as e:

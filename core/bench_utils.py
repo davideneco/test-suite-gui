@@ -26,10 +26,9 @@ try:
 except Exception:
     read_ram_temperature_power = None
 
-_OCLBURN_SRC = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "third_party", "benchsuite_oclburn", "oclburn.c",
-)
+from core.resources import get_resource_path
+
+_OCLBURN_SRC = get_resource_path("third_party", "benchsuite_oclburn", "oclburn.c")
 
 ProgressCb = Optional[Callable[[int, str], None]]
 SeriesCb   = Optional[Callable[[dict], None]]   # {"t", "temp", "power", "freq_graphics", "freq_memory"}
@@ -261,6 +260,8 @@ def _find_tool_path_uncached(name: str) -> str:
         app_dir = os.path.dirname(os.path.abspath(__file__))
         cwd = os.getcwd()
         for base_dir in [app_dir, os.path.dirname(app_dir), cwd]:
+            if not base_dir or not os.path.isdir(base_dir):
+                continue
             found_paths = _find_in_folder_recursive(base_dir, name, max_depth=3)
             if found_paths:
                 return found_paths[0]

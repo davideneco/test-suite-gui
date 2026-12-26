@@ -2,6 +2,23 @@
 """Historique des versions affiché sur la page d'accueil de BenchSuite."""
 
 CHANGELOG_UPDATES = [
+    "<b>Version 1.0.50 — exécutable unique Linux (.pyz) sans terminal visible :</b> "
+    "(1) <b>Construction en 1 fichier (<tt>build_singlefile.sh</tt>) :</b> génère "
+    "<tt>dist/BenchSuite-v&lt;version&gt;</tt> (~800 Ko, exécutable autonome basé sur le Python / GTK4 / Libadwaita "
+    "natifs d’Ubuntu, zéro conflit GPU/Wayland/glibc) embarquant l’application, les séquences <tt>suites/</tt>, "
+    "l’icône SVG, Chart.js hors ligne, <tt>stream.c</tt> et <tt>oclburn.c</tt>. "
+    "(2) <b>Lanceur intégré sans terminal (<tt>core/launcher.py</tt>) :</b> reprend la configuration de "
+    "<tt>benchsuite.sh</tt> (<tt>GSK_RENDERER=cairo</tt>, <tt>LIBGL_ALWAYS_SOFTWARE=1</tt>, chargement "
+    "<tt>ipmi_*</tt> best-effort), redirige les journaux vers <tt>~/.cache/benchsuite/benchsuite.log</tt> "
+    "(rotation 2 Mo), filtre le bruit EGL/DRI et affiche une alerte graphique (<tt>zenity</tt> / "
+    "<tt>kdialog</tt> / <tt>notify-send</tt> / <tt>xmessage</tt>) si un paquet <tt>apt</tt> manque. "
+    "Options intégrées : <tt>--cli</tt>, <tt>--install-desktop</tt> (<tt>Terminal=false</tt>), "
+    "<tt>--detach</tt>, <tt>--foreground</tt>, <tt>--debug</tt>, <tt>--version</tt>. "
+    "(3) <b>Ressources &amp; privilèges (<tt>core/resources.py</tt>) :</b> extraction atomique privée "
+    "(<tt>0o700</tt>/<tt>0o600</tt>) dans <tt>~/.cache/benchsuite/bundle-&lt;hash&gt;/</tt> pour les fichiers "
+    "exigés sur disque (<tt>priv_helper.py</tt>, <tt>suites/</tt>, <tt>stream.c</tt>, <tt>oclburn.c</tt>, "
+    "icône SVG), lecture directe en mémoire pour Chart.js et utilisation systématique du <tt>python3</tt> "
+    "système dans <tt>privileged.py</tt>, <tt>cpu_tuning.py</tt>, <tt>ssd_page.py</tt> et <tt>nvidia_page.py</tt>.",
     "<b>Version 1.0.49 — viewer Windows : base SQLite relationnelle v2, vues SQL, FTS5 &amp; Explorateur SQL :</b> "
     "(1) <b>Schéma SQLite v2 enrichi (<tt>windows_viewer/benchsuite_viewer.py</tt>) :</b> "
     "migration automatique sans perte depuis la v1 (relecture des rapports déjà indexés pour le remplissage complet), "

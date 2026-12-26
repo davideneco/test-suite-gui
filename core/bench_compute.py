@@ -36,7 +36,9 @@ from core.bench_utils import (
     with_fault_watch,
 )
 
-_STREAM_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party", "stream", "stream.c")
+from core.resources import get_resource_path
+
+_STREAM_SRC = get_resource_path("third_party", "stream", "stream.c")
 
 
 def _parse_size_bytes(txt: str) -> int:

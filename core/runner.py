@@ -27,10 +27,11 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
 
+from core.resources import get_repo_root, get_resource_path
 from core.result import BenchmarkResult
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUITE_DIRS = [os.path.join(ROOT, "suites"), os.path.expanduser("~/.benchsuite/suites")]
+ROOT = get_repo_root()
+SUITE_DIRS = [get_resource_path("suites"), os.path.expanduser("~/.benchsuite/suites")]
 STATE_VERSION = 1
 CHECKPOINT_EVERY_S = float(os.environ.get("BENCHSUITE_CHECKPOINT_S", "30"))
 MAX_PARTIAL_POINTS = 4000

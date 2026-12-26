@@ -482,18 +482,10 @@ def _chart_scripts_html() -> str:
     global _CHARTJS_SCRIPTS_CACHE
     if _CHARTJS_SCRIPTS_CACHE is not None:
         return _CHARTJS_SCRIPTS_CACHE
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    asset_dir = os.path.join(root, "third_party", "chartjs")
+    from core.resources import read_resource_text
     tags = []
     for fname, cdn_url in _CHARTJS_ASSETS:
-        fpath = os.path.join(asset_dir, fname)
-        content = ""
-        if os.path.isfile(fpath):
-            try:
-                with open(fpath, encoding="utf-8") as f:
-                    content = f.read()
-            except Exception:
-                content = ""
+        content = read_resource_text("third_party", "chartjs", fname)
         if content.strip():
             # Sécurité parser HTML : empêcher toute fermeture prématurée de balise </script>
             safe_js = re.sub(r"</script", r"<\/script", content, flags=re.IGNORECASE)

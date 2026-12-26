@@ -312,7 +312,8 @@ def apply_cpu_settings(
     }
 
     try:
-        res = run_elevated([sys.executable, "-I", "-c", _APPLY_CPU_SCRIPT, json.dumps(payload)], timeout=30)
+        from core.resources import get_system_python
+        res = run_elevated([get_system_python(), "-I", "-c", _APPLY_CPU_SCRIPT, json.dumps(payload)], timeout=30)
         if res.returncode == 0:
             try:
                 data = json.loads(res.stdout.strip())

@@ -4,7 +4,7 @@
 
 BenchSuite regroupe, dans une interface GTK4/Libadwaita et en ligne de commande, les meilleurs outils open source de test (stress-ng, fio, gpu-burn, gpu-fryer, nvbandwidth, DCGM, clpeak, vkpeak, STREAM, iperf3…). Il lance les tests, surveille capteurs et pannes matérielles pendant l'exécution, rend un **verdict automatique** et produit des rapports exploitables (HTML, PDF, JSON, CSV).
 
-Version actuelle : **1.0.49**
+Version actuelle : **1.0.50**
 
 ---
 
@@ -52,6 +52,27 @@ chmod +x install.sh benchsuite.sh check_environment.py cli.py
 ./check_environment.py  # vérifie ce qui est présent / manquant
 ./benchsuite.sh         # interface graphique
 ```
+
+### Exécutable unique Linux (sans terminal visible)
+
+Pour ne transporter qu'**un seul fichier** (~800 Ko, utilise le Python / GTK4 / Libadwaita natifs d'Ubuntu sans conflit GPU/Wayland/glibc) :
+
+```bash
+./build_singlefile.sh            # crée dist/BenchSuite-v<version>
+./build_singlefile.sh --install  # crée aussi l'icône et le raccourci menu/bureau (Terminal=false)
+```
+
+Options du fichier généré (`chmod +x` inclus) :
+
+```bash
+./BenchSuite-v<version>                    # interface graphique (logs dans ~/.cache/benchsuite/benchsuite.log)
+./BenchSuite-v<version> --install-desktop  # installe le raccourci sans terminal pointant vers ce fichier
+./BenchSuite-v<version> --detach           # libère immédiatement le terminal courant
+./BenchSuite-v<version> --cli --suites     # mode ligne de commande depuis le même fichier
+./BenchSuite-v<version> --debug            # sortie console complète (dépannage)
+```
+
+Si un paquet `apt` de base manque (GTK4, `psutil`, `reportlab`), une boîte de dialogue graphique (`zenity` / `kdialog` / `notify-send` / `xmessage`) affiche la commande d'installation Ubuntu. Les outils de benchmark matériels (`stress-ng`, `fio`, `iperf3`, `nvidia-smi`, `nvme`, `smartctl`, `ipmitool`…) restent des paquets système.
 
 **Téléchargement avec la version dans le nom du fichier :** le bouton « Download ZIP » d'une branche donne toujours le même nom (`test-suite-gui-<branche>.zip`). Chaque version publiée porte aussi un tag `v<version>` ; son archive s'appelle `test-suite-gui-<version>.zip` :
 

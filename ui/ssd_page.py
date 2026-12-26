@@ -246,8 +246,9 @@ class SsdPage(Gtk.Box):
 
         def work():
             if elevated:
-                # pkexec / sudo changent de répertoire courant : chemin du dépôt explicite, sinon « No module named core »
-                _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                # pkexec / sudo changent de répertoire courant : chemin explicite (dépôt ou archive .pyz), sinon « No module named core »
+                from core.resources import get_python_import_root, get_system_python
+                _root = get_python_import_root()
                 py_script = f"""
 import json, sys
 sys.path.insert(0, {_root!r})
@@ -255,7 +256,7 @@ from core.ssd_diagnostics import get_all_ssd_diagnostics
 print(json.dumps(get_all_ssd_diagnostics(elevated=True)))
 """
                 try:
-                    res = run_elevated([sys.executable, "-c", py_script], timeout=35)
+                    res = run_elevated([get_system_python(), "-c", py_script], timeout=35)
                     if res and res.returncode == 0 and res.stdout.strip():
                         return json.loads(res.stdout.strip()), True, "🟢 Audit SMART Administrateur terminé avec succès ! 100% des compteurs sont déverrouillés."
                     else:

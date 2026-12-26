@@ -24,7 +24,17 @@ import uuid
 from typing import Optional
 
 
-_HELPER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "priv_helper.py")
+from core.resources import get_resource_path, get_system_python
+
+_HELPER_PATH = get_resource_path("core", "priv_helper.py", materialize=False)
+
+
+def _get_helper_path() -> str:
+    """Retourne un chemin fichier réel vers `priv_helper.py` (extrait en cache privé si packagé .pyz)."""
+    path = get_resource_path("core", "priv_helper.py", materialize=True)
+    return path if os.path.isfile(path) else _HELPER_PATH
+
+
 _HELPER_LOCK = threading.Lock()   # verrou court : lecture/écriture de la référence _HELPER uniquement (ne jamais bloquer l'UI)
 _LAUNCH_LOCK = threading.Lock()   # sérialise le démarrage interactif (Polkit / sudo -v) sans bloquer _active_helper()
 _SUDO_LOCK = threading.Lock()
@@ -387,20 +397,21 @@ def is_session_elevated() -> bool:
 
 def _select_launcher() -> tuple:
     """Choisit le lanceur de l'assistant (`pkexec` en session graphique, `sudo` en terminal)."""
-    py_exe = sys.executable or shutil.which("python3") or "python3"
+    py_exe = get_system_python()
+    helper_path = _get_helper_path()
     has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     has_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
 
     # En session graphique (ou sans TTY), pkexec affiche la fenêtre Polkit standard ; -I isole Python (ignore PYTHONPATH/site utilisateur)
     if shutil.which("pkexec") and (has_display or not has_tty):
-        return "pkexec", ["pkexec", py_exe, "-I", "-u", _HELPER_PATH]
+        return "pkexec", ["pkexec", py_exe, "-I", "-u", helper_path]
 
     # En CLI sans interface graphique avec terminal : `sudo -v` puis assistant `sudo -n`
     if shutil.which("sudo"):
-        return "sudo", [py_exe, "-I", "-u", _HELPER_PATH]
+        return "sudo", [py_exe, "-I", "-u", helper_path]
 
     if shutil.which("pkexec"):
-        return "pkexec", ["pkexec", py_exe, "-I", "-u", _HELPER_PATH]
+        return "pkexec", ["pkexec", py_exe, "-I", "-u", helper_path]
 
     raise FileNotFoundError("Ni pkexec ni sudo ne sont disponibles sur le système.")
 
@@ -462,14 +473,15 @@ def start_elevated_job(cmd_args: list, env: Optional[dict] = None) -> ElevatedPr
     client = _active_helper()
     if client is None:
         # Cas sudo -n ou uid=0 : démarrer l'assistant sans invite pour disposer d'une poignée ElevatedProcess.
-        py_exe = sys.executable or shutil.which("python3") or "python3"
+        py_exe = get_system_python()
+        helper_path = _get_helper_path()
         prefix = [] if is_root() else ["sudo", "-n"]
         with _LAUNCH_LOCK:
             global _HELPER
             client = _active_helper()
             if client is None:
                 new_client, l_err = _PrivHelperClient.launch(
-                    prefix + [py_exe, "-I", "-u", _HELPER_PATH], auth_timeout_s=15.0
+                    prefix + [py_exe, "-I", "-u", helper_path], auth_timeout_s=15.0
                 )
                 if new_client is None:
                     raise RuntimeError(l_err)

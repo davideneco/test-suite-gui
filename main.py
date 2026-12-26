@@ -30,7 +30,7 @@ from exporters.export import (export_html, export_all, save_to_history, load_his
 
 APP_ID     = "io.benchsuite.app"
 APP_NAME   = "BenchSuite"
-VERSION    = "1.0.49"
+VERSION    = "1.0.50"
 OUTPUT_DIR = os.path.expanduser("~/BenchmarkResults")
 
 _VERSION_DISPLAY: list = []
@@ -46,6 +46,11 @@ def get_full_version_display():
 def _full_version_display():
     v = VERSION
     try:
+        from core.resources import is_bundled, read_build_info
+        if is_bundled():
+            info = read_build_info()
+            h = str(info.get("commit") or "").strip()
+            return f"{VERSION} [{h}]" if h else VERSION
         import subprocess
         root = os.path.dirname(os.path.abspath(__file__))
         h = subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, timeout=3).decode().strip()
@@ -3538,14 +3543,15 @@ def _ensure_desktop_icon() -> None:
     Best-effort : ne lève jamais d'exception.
     """
     try:
+        from core.resources import get_executable_path, get_resource_path
         root = os.path.dirname(os.path.abspath(__file__))
-        src_svg = os.path.join(root, "assets", f"{APP_ID}.svg")
+        src_svg = get_resource_path("assets", f"{APP_ID}.svg")
         if not os.path.isfile(src_svg):
             return
         display = Gdk.Display.get_default()
         if display is not None:
             icon_theme = Gtk.IconTheme.get_for_display(display)
-            assets_dir = os.path.join(root, "assets")
+            assets_dir = os.path.dirname(src_svg)
             if assets_dir not in (icon_theme.get_search_path() or []):
                 icon_theme.add_search_path(assets_dir)
         # Installer l'icône utilisateur et l'entrée .desktop assortie à APP_ID (idempotent)
@@ -3567,8 +3573,13 @@ def _ensure_desktop_icon() -> None:
                 f.write(svg_bytes)
         apps_dir = os.path.join(data_home, "applications")
         desk_path = os.path.join(apps_dir, f"{APP_ID}.desktop")
-        launcher = os.path.join(root, "benchsuite.sh")
-        exec_cmd = f'"{launcher}"' if os.path.isfile(launcher) else f'python3 "{os.path.join(root, "main.py")}"'
+        bundle_exe = get_executable_path()
+        if bundle_exe:
+            esc = bundle_exe.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+            exec_cmd = f'"{esc}"'
+        else:
+            launcher = os.path.join(root, "benchsuite.sh")
+            exec_cmd = f'"{launcher}"' if os.path.isfile(launcher) else f'python3 "{os.path.join(root, "main.py")}"'
         desk_content = (
             "[Desktop Entry]\n"
             "Version=1.0\n"

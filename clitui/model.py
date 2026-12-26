@@ -439,13 +439,17 @@ def install_commands(tool: str) -> List[Tuple[str, str]]:
 
 @functools.lru_cache(maxsize=1)
 def read_version() -> str:
-    """Version affichée (lue dans main.py sans l'importer : pas de GTK nécessaire). Chaîne vide si illisible."""
+    """Version affichée (lue dans main.py ou _benchsuite_build.json sans importer GTK). Chaîne vide si illisible."""
     try:
-        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py"), encoding="utf-8") as f:
-            for line in f:
-                m = re.match(r'^VERSION\s*=\s*"([^"]+)"', line)
-                if m:
-                    return m.group(1).split()[0]
+        from core.resources import read_build_info, read_resource_text
+        info = read_build_info()
+        if info.get("version"):
+            return str(info["version"]).split()[0]
+        src = read_resource_text("main.py")
+        for line in src.splitlines():
+            m = re.match(r'^VERSION\s*=\s*"([^"]+)"', line)
+            if m:
+                return m.group(1).split()[0]
     except Exception:
         pass
     return ""
